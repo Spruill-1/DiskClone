@@ -117,7 +117,7 @@ namespace DiskClone
         if (!sourceDisk->layoutKnown) { Refuse(L"cannot read the source disk's partition table (I/O error); refusing to guess"); }
         if (!targetDisk->layoutKnown)
         {
-            Refuse(L"cannot read the target disk's partition table (I/O error); refusing to treat it as empty — the dynamic-disk check needs it");
+            Refuse(L"cannot read the target disk's partition table (I/O error); refusing to treat it as empty - the dynamic-disk check needs it");
         }
 
         if (IsDynamicOrStorageSpaces(*sourceDisk)) { Refuse(L"source is a dynamic disk or Storage Spaces member (unsupported)"); }
@@ -126,7 +126,7 @@ namespace DiskClone
         {
             Refuse(L"logical sector sizes differ (source " + std::to_wstring(sourceDisk->logicalSectorSize) +
                 L", target " + std::to_wstring(targetDisk->logicalSectorSize) +
-                L") — cloning across 512e/4Kn is unsupported");
+                L") - cloning across 512e/4Kn is unsupported");
         }
 
         if (sourceDisk->style != PARTITION_STYLE_GPT && sourceDisk->style != PARTITION_STYLE_MBR)
@@ -373,7 +373,7 @@ namespace DiskClone
         wprintf(L"  Source: %s, %s, %s%s\n",
             plan.sourceDisk.model.c_str(), FormatBytes(plan.sourceDisk.size).c_str(),
             plan.sourceDisk.style == PARTITION_STYLE_GPT ? L"GPT" : L"MBR",
-            plan.sourceIsLive ? L" (RUNNING SYSTEM — VSS snapshot will be used)" : L"");
+            plan.sourceIsLive ? L" (RUNNING SYSTEM - VSS snapshot will be used)" : L"");
         wprintf(L"  Target: %s, %s  ** ALL DATA WILL BE DESTROYED **\n",
             plan.targetDisk.model.c_str(), FormatBytes(plan.targetDisk.size).c_str());
         wprintf(L"  Identity: %s\n\n",

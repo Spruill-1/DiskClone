@@ -278,7 +278,7 @@ namespace DiskClone
             throw Error(ExitCode::SafetyRefusal,
                 std::wstring(role) + L" disk " + std::to_wstring(expected.number) +
                 L" changed since it was validated (" + what +
-                L"); disks may have been added or removed — re-run diskclone");
+                L"); disks may have been added or removed - re-run diskclone");
         };
         if (!current) { refuse(L"no longer present"); }
         if (current->serial != expected.serial) { refuse(L"serial number differs"); }

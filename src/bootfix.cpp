@@ -352,7 +352,7 @@ namespace DiskClone
 
         wprintf(L"\nTo use the clone:\n");
         wprintf(L"  1. Shut down and physically swap the drives (remove or replace the source).\n");
-        wprintf(L"  2. Boot — firmware forces its boot disk online automatically.\n");
+        wprintf(L"  2. Boot - firmware forces its boot disk online automatically.\n");
         if (plan.opts.expand)
         {
             wprintf(L"  3. The Windows partition was expanded but the filesystem is still the old\n");

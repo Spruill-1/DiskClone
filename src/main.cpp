@@ -49,25 +49,158 @@ namespace
         return FALSE;
     }
 
-    void Usage()
+    void PrintSynopsisAndOptions()
     {
         wprintf(
-            L"diskclone %s — clone physical disks on Windows, preserving bootability\n\n"
+            L"diskclone %s - clone physical disks on Windows, preserving bootability\n\n"
             L"Usage:\n"
             L"  diskclone list\n"
             L"  diskclone clone --source N --target N [--expand] [--new-ids] [--force] [--dry-run]\n"
+            L"  diskclone help\n"
+            L"  diskclone completion powershell\n"
             L"  diskclone --version\n\n",
             DC_VERSION_STRING);
         wprintf(
             L"Options:\n"
             L"  --source N   source physical disk number (see 'diskclone list')\n"
-            L"  --target N   target physical disk number — ALL DATA ON IT IS DESTROYED\n"
+            L"  --target N   target physical disk number - ALL DATA ON IT IS DESTROYED\n"
             L"  --expand     grow the Windows partition to fill a larger target;\n"
             L"               trailing partitions (e.g. WinRE) are relocated to the disk end\n"
             L"  --new-ids    stamp fresh disk/partition IDs and repair boot files with bcdboot\n"
             L"               so source and clone can stay connected side by side\n"
             L"  --force      skip the interactive confirmation\n"
             L"  --dry-run    print the clone plan and exit without touching anything\n");
+    }
+
+    // Short form, printed on argument errors.
+    void Usage()
+    {
+        PrintSynopsisAndOptions();
+        wprintf(L"\nRun 'diskclone help' for a walkthrough and details.\n");
+    }
+
+    // Full guide, printed by 'diskclone help' (and --help/-h/-?//?).
+    int CmdHelp()
+    {
+        PrintSynopsisAndOptions();
+        wprintf(
+            L"\n"
+            L"What it does:\n"
+            L"  Copies one physical disk onto another - including the disk Windows is\n"
+            L"  currently running from - and keeps the result bootable. The typical job:\n"
+            L"  move Windows to a bigger drive (HDD -> SSD, small SSD -> big SSD).\n"
+            L"  A running system is copied from VSS snapshots, so the clone is consistent\n"
+            L"  even while you keep using the machine.\n\n"
+            L"Quick start (upgrade your boot drive to a bigger one):\n"
+            L"  1. Connect the new drive and open an elevated (Administrator) prompt.\n"
+            L"  2. Run:  diskclone list\n"
+            L"     Note the disk numbers of your current drive and the new one.\n"
+            L"     The disk hosting the running OS is marked [SYSTEM].\n"
+            L"  3. Preview first:  diskclone clone --source 0 --target 1 --expand --dry-run\n"
+            L"     This prints the exact clone plan and touches nothing. Review it.\n"
+            L"  4. Re-run without --dry-run. You must type the target disk number to\n"
+            L"     confirm - ALL DATA ON THE TARGET IS DESTROYED.\n"
+            L"  5. When it finishes: shut down, swap the drives, boot from the clone.\n\n");
+        wprintf(
+            L"Choosing an identity mode:\n"
+            L"  default      A true clone: the target keeps the source's disk identity and\n"
+            L"               boots unchanged after you physically swap the drives. Until\n"
+            L"               then the clone is left OFFLINE (Windows cannot keep two disks\n"
+            L"               with the same identity online at once).\n"
+            L"  --new-ids    The clone gets a fresh identity, comes online immediately, and\n"
+            L"               its boot files are rebuilt with bcdboot. Use this when source\n"
+            L"               and clone should stay connected side by side.\n\n"
+            L"Safety:\n"
+            L"  - Nothing is written before you confirm; --dry-run previews any clone.\n"
+            L"  - Refuses to overwrite the running OS disk, the in-use boot/system\n"
+            L"    partition, or a disk holding a pagefile.\n"
+            L"  - BitLocker-protected sources are refused; decrypt fully first\n"
+            L"    (manage-bde -off C:).\n"
+            L"  - If anything fails, the error message states exactly whether the target\n"
+            L"    was modified.\n\n");
+        wprintf(
+            L"Tab completion (PowerShell):\n"
+            L"  Generate the completer script once (elevated), then load it from your\n"
+            L"  PowerShell profile:\n"
+            L"    diskclone completion powershell > \"$HOME\\diskclone-completion.ps1\"\n"
+            L"    Add-Content $PROFILE '. \"$HOME\\diskclone-completion.ps1\"'\n"
+            L"  Completes verbs, clone options, and attached disk numbers (with model\n"
+            L"  and size shown in the tooltip).\n\n");
+        wprintf(
+            L"Exit codes:\n"
+            L"  0  success                    4  VSS failure (target untouched)\n"
+            L"  1  usage error                5  copy/I-O error\n"
+            L"  2  not elevated               6  finalization error (data copy succeeded)\n"
+            L"  3  safety refusal (target     130  cancelled by user\n"
+            L"     untouched)\n\n"
+            L"Full documentation: https://github.com/Spruill-1/DiskClone\n");
+        return 0;
+    }
+
+    // Emits a PowerShell argument completer for this tool. Users save the
+    // output once and dot-source it from $PROFILE (the exe's manifest requires
+    // elevation, so running diskclone itself at profile load would UAC-prompt
+    // every shell start). For the same reason the completer resolves disk
+    // numbers via WMI rather than by calling 'diskclone list'.
+    int CmdCompletion(const std::wstring& shell)
+    {
+        if (shell != L"powershell")
+        {
+            fwprintf(stderr, L"unsupported shell '%s' (supported: powershell)\n", shell.c_str());
+            return static_cast<int>(ExitCode::Usage);
+        }
+
+        wprintf(
+            L"# diskclone tab-completion for PowerShell.\n"
+            L"# Generate once from an elevated prompt and load from your profile:\n"
+            L"#   diskclone completion powershell > \"$HOME\\diskclone-completion.ps1\"\n"
+            L"#   Add-Content $PROFILE '. \"$HOME\\diskclone-completion.ps1\"'\n"
+            L"Register-ArgumentCompleter -Native -CommandName diskclone, diskclone.exe -ScriptBlock {\n"
+            L"    param($wordToComplete, $commandAst, $cursorPosition)\n"
+            L"    $words = @($commandAst.CommandElements | Select-Object -Skip 1 | ForEach-Object { $_.Extent.Text })\n"
+            L"    if ($wordToComplete -and $words.Count -gt 0 -and $words[-1] -eq $wordToComplete) {\n"
+            L"        $words = @($words | Select-Object -SkipLast 1)\n"
+            L"    }\n"
+            L"    $pairs = @()\n"
+            L"    if ($words.Count -eq 0) {\n"
+            L"        $pairs = @(\n"
+            L"            @{ t = 'list';       d = 'Show physical disks and their numbers' },\n"
+            L"            @{ t = 'clone';      d = 'Clone one physical disk onto another' },\n"
+            L"            @{ t = 'help';       d = 'Full guide: quick start, identity modes, safety, exit codes' },\n"
+            L"            @{ t = 'completion'; d = 'Emit this tab-completion script' },\n"
+            L"            @{ t = '--version';  d = 'Print the version' }\n"
+            L"        )\n"
+            L"    }\n"
+            L"    elseif ($words[0] -eq 'clone') {\n"
+            L"        $prev = $words[-1]\n"
+            L"        if ($prev -eq '--source' -or $prev -eq '--target') {\n"
+            L"            foreach ($disk in (Get-CimInstance Win32_DiskDrive | Sort-Object Index)) {\n"
+            L"                $gb = [math]::Round($disk.Size / 1GB)\n"
+            L"                $pairs += @{ t = \"$($disk.Index)\"; d = \"$($disk.Model), $gb GB\" }\n"
+            L"            }\n"
+            L"        }\n"
+            L"        else {\n"
+            L"            $opts = @(\n"
+            L"                @{ t = '--source';  d = 'Source physical disk number' },\n"
+            L"                @{ t = '--target';  d = 'Target disk number - ALL DATA ON IT IS DESTROYED' },\n"
+            L"                @{ t = '--expand';  d = 'Grow the Windows partition to fill a larger target' },\n"
+            L"                @{ t = '--new-ids'; d = 'Fresh disk IDs so source and clone can stay attached together' },\n"
+            L"                @{ t = '--force';   d = 'Skip the interactive confirmation' },\n"
+            L"                @{ t = '--dry-run'; d = 'Print the clone plan without touching anything' }\n"
+            L"            )\n"
+            L"            $pairs = @($opts | Where-Object { $words -notcontains $_.t })\n"
+            L"        }\n"
+            L"    }\n"
+            L"    elseif ($words[0] -eq 'completion') {\n"
+            L"        $pairs = @(@{ t = 'powershell'; d = 'PowerShell completer script' })\n"
+            L"    }\n"
+            L"    foreach ($pair in $pairs) {\n"
+            L"        if ($pair.t -like \"$wordToComplete*\") {\n"
+            L"            [System.Management.Automation.CompletionResult]::new($pair.t, $pair.t, 'ParameterValue', $pair.d)\n"
+            L"        }\n"
+            L"    }\n"
+            L"}\n");
+        return 0;
     }
 
     // -----------------------------------------------------------------------
@@ -263,7 +396,7 @@ namespace
                     {
                         throw Error(ExitCode::CopyFailure,
                             L"cannot lock volume " + volume.guidPath +
-                            L" on the online target; something is using it — aborting before the copy");
+                            L" on the online target; something is using it - aborting before the copy");
                     }
                 }
             }
@@ -388,6 +521,16 @@ int wmain(int argc, wchar_t** argv)
         {
             wprintf(L"diskclone %s\n", DC_VERSION_STRING);
             return 0;
+        }
+
+        if (verb == L"help" || verb == L"--help" || verb == L"-h" || verb == L"-?" || verb == L"/?")
+        {
+            return CmdHelp();
+        }
+
+        if (verb == L"completion")
+        {
+            return CmdCompletion(argc >= 3 ? argv[2] : L"powershell");
         }
 
         if (verb == L"list") { return CmdList(); }

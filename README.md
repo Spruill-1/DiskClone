@@ -27,6 +27,24 @@ Run from an elevated prompt (the manifest enforces this).
 ```
 diskclone list
 diskclone clone --source N --target N [--expand] [--new-ids] [--force] [--dry-run]
+diskclone help
+diskclone completion powershell
+```
+
+`diskclone help` (also `--help`/`-h`/`-?`/`/?`) prints a first-time-user guide: a
+quick-start walkthrough, the identity modes, safety behavior, and exit codes.
+
+### Tab completion (PowerShell)
+
+`diskclone completion powershell` emits a `Register-ArgumentCompleter` script that
+completes verbs, `clone` options (already-used options are filtered out), and live
+disk numbers for `--source`/`--target` (with model and size in the tooltip, via WMI
+so pressing Tab never triggers a UAC prompt). Generate it once from an elevated
+prompt and load it from your profile:
+
+```powershell
+diskclone completion powershell > "$HOME\diskclone-completion.ps1"
+Add-Content $PROFILE '. "$HOME\diskclone-completion.ps1"'
 ```
 
 | Option | Effect |

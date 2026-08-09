@@ -30,12 +30,22 @@ jobs:
       # The runner is x64, so only x64 binaries can execute here. ARM64 gets
       # build coverage; its behavior is identical by construction (no
       # architecture-specific code paths).
-      - name: Smoke test (--version, usage)
+      - name: Smoke test (--version, help, completion)
         if: matrix.platform == 'x64'
         shell: powershell
         run: |
           & ".\x64\${{ matrix.configuration }}\diskclone.exe" --version
           if ($LASTEXITCODE -ne 0) { exit 1 }
+          $help = & ".\x64\${{ matrix.configuration }}\diskclone.exe" help
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          if (-not ($help -match 'Quick start')) { Write-Error 'help output missing quick start'; exit 1 }
+          # The completion script must emit, parse, and actually complete.
+          & ".\x64\${{ matrix.configuration }}\diskclone.exe" completion powershell > completion.ps1
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          . .\completion.ps1
+          $line = 'diskclone clone --ex'
+          $m = (TabExpansion2 -inputScript $line -cursorColumn $line.Length).CompletionMatches.CompletionText
+          if ($m -notcontains '--expand') { Write-Error "completion for '--ex' gave: $m"; exit 1 }
 
       # Full end-to-end clone verification on scratch VHDX disks (GPT + MBR
       # rounds). Runners execute elevated; the test needs only inbox diskpart
