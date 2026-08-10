@@ -46,6 +46,37 @@ jobs:
           $line = 'diskclone clone --ex'
           $m = (TabExpansion2 -inputScript $line -cursorColumn $line.Length).CompletionMatches.CompletionText
           if ($m -notcontains '--expand') { Write-Error "completion for '--ex' gave: $m"; exit 1 }
+          $line = 'diskclone clone --st'
+          $m = (TabExpansion2 -inputScript $line -cursorColumn $line.Length).CompletionMatches.CompletionText
+          if ($m -notcontains '--strip-oem') { Write-Error "completion for '--st' gave: $m"; exit 1 }
+          $line = 'diskclone ha'
+          $m = (TabExpansion2 -inputScript $line -cursorColumn $line.Length).CompletionMatches.CompletionText
+          if ($m -notcontains 'harvest-drivers') { Write-Error "completion for 'ha' gave: $m"; exit 1 }
+
+      # Cross-machine surface. harvest-drivers just shells out to inbox
+      # pnputil, so it is safe anywhere; the runner may legitimately export
+      # zero third-party packages, which is a warning, not a failure.
+      - name: Smoke test (harvest-drivers, cross-machine option gating)
+        if: matrix.platform == 'x64'
+        shell: powershell
+        run: |
+          # Everything goes through cmd /c: these commands write to stderr and
+          # return non-zero by design, and under $ErrorActionPreference='stop'
+          # PowerShell would turn native stderr into a terminating error.
+          $exe = ".\x64\${{ matrix.configuration }}\diskclone.exe"
+          $drivers = "$env:RUNNER_TEMP\dc-drivers"
+          cmd /c "`"$exe`" harvest-drivers `"$drivers`" >nul 2>&1"
+          if ($LASTEXITCODE -ne 0) { Write-Error "harvest-drivers gave exit $LASTEXITCODE"; exit 1 }
+          # --strip-oem and --drivers edit the clone's contents, so they must be
+          # refused without --new-ids. That is rejected during argument parsing,
+          # before any disk is opened, so this touches nothing.
+          cmd /c "`"$exe`" clone --source 0 --target 1 --strip-oem >nul 2>&1"
+          if ($LASTEXITCODE -ne 1) { Write-Error "--strip-oem without --new-ids gave exit $LASTEXITCODE, expected 1"; exit 1 }
+          cmd /c "`"$exe`" clone --source 0 --target 1 --drivers `"$drivers`" >nul 2>&1"
+          if ($LASTEXITCODE -ne 1) { Write-Error "--drivers without --new-ids gave exit $LASTEXITCODE, expected 1"; exit 1 }
+          # The last native call above exited 1 on purpose; the powershell shell
+          # appends 'exit $LASTEXITCODE', so reset it or the step fails.
+          exit 0
 
       # Full end-to-end clone verification on scratch VHDX disks (GPT + MBR
       # rounds). Runners execute elevated; the test needs only inbox diskpart

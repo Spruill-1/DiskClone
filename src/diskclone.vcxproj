@@ -79,6 +79,7 @@
     <ClCompile Include="vss.cpp" />
     <ClCompile Include="copy.cpp" />
     <ClCompile Include="bootfix.cpp" />
+    <ClCompile Include="migrate.cpp" />
   </ItemGroup>
   <ItemGroup>
     <ResourceCompile Include="version.rc" />
@@ -93,6 +94,7 @@
     <ClInclude Include="vss.h" />
     <ClInclude Include="copy.h" />
     <ClInclude Include="bootfix.h" />
+    <ClInclude Include="migrate.h" />
   </ItemGroup>
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />
 </Project>

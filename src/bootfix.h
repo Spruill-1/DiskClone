@@ -9,10 +9,15 @@
 //   - FinalizeNewIds is the --new-ids epilogue: online the target, temp-mount
 //     the clone's Windows volume and boot partition, rebuild the BCD with
 //     inbox bcdboot.exe (always with /s — never against the running system's
-//     own boot partition), reset the clone's MountedDevices registry map so
-//     its fresh partition IDs re-map at first boot, and extend the NTFS
+//     own boot partition), re-point the clone's WinRE registration with inbox
+//     reagentc.exe (ReAgent.xml pins WinRE by disk ID + byte offset, both of
+//     which a clone can change), reset the clone's MountedDevices registry map
+//     so its fresh partition IDs re-map at first boot, and extend the NTFS
 //     filesystem if --expand grew the Windows partition.
-//   - PrintSwapInstructions is the default-mode epilogue.
+//   - PrintSwapInstructions is the default-mode epilogue. That mode cannot
+//     re-point WinRE itself — mounting the clone would require onlining a disk
+//     that still carries the source's identity — so it prints the reagentc
+//     commands to run after the first boot from the clone.
 
 #include "layout.h"
 

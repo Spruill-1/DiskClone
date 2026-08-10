@@ -1,15 +1,21 @@
 name: Release
 
 # Tag a commit vX.Y.Z (matching src/version.h) to build both architectures,
-# package them with SHA-256 sums, and publish a GitHub release. These stable
-# per-version download URLs are what the future winget manifest will point at.
+# SIGN them, package them with SHA-256 sums, publish a GitHub release, and
+# render the winget manifests for that version. These stable per-version
+# download URLs are what the winget manifest points at.
+#
+# Step order is load-bearing: build -> sign -> zip -> hash. The signature is
+# part of the .exe, so hashing before signing would publish (and have winget
+# pin) the hash of an UNSIGNED binary.
 
 on:
   push:
     tags: [ 'v*' ]
 
 permissions:
-  contents: write
+  contents: write   # create the release
+  id-token: write   # Azure OIDC federated credential for signing
 
 jobs:
   release:
@@ -29,6 +35,47 @@ jobs:
       - name: Build ARM64
         run: msbuild DiskClone.sln /m /warnaserror /p:Configuration=Release /p:Platform=ARM64
 
+      # Federated credential - no client secret is stored. The signing action
+      # picks this login up through DefaultAzureCredential.
+      - name: Azure login (OIDC)
+        uses: azure/login@v3
+        with:
+          client-id: ${{ secrets.AZURE_CLIENT_ID }}
+          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+
+      # Azure Artifact Signing (renamed from Trusted Signing in January 2026;
+      # the account input is 'signing-account-name' - 'trusted-signing-account-name'
+      # is deprecated). Certificates are short-lived (~72h), so the RFC3161
+      # timestamp is what keeps the signature valid after they expire. It is set
+      # explicitly rather than relying on the action default.
+      - name: Sign binaries
+        uses: azure/artifact-signing-action@v2
+        with:
+          endpoint: ${{ vars.AZURE_SIGNING_ENDPOINT }}
+          signing-account-name: ${{ vars.AZURE_SIGNING_ACCOUNT }}
+          certificate-profile-name: ${{ vars.AZURE_CERT_PROFILE }}
+          files: |
+            ${{ github.workspace }}\x64\Release\diskclone.exe
+            ${{ github.workspace }}\ARM64\Release\diskclone.exe
+          file-digest: SHA256
+          timestamp-rfc3161: http://timestamp.acs.microsoft.com
+          timestamp-digest: SHA256
+
+      # Fail the release rather than ship a binary that is unsigned, or signed
+      # without a countersignature (which would stop validating within days).
+      - name: Verify signatures
+        shell: powershell
+        run: |
+          $failed = $false
+          foreach ($exe in @('x64\Release\diskclone.exe', 'ARM64\Release\diskclone.exe')) {
+              $sig = Get-AuthenticodeSignature $exe
+              "{0}: {1} / signer={2}" -f $exe, $sig.Status, $sig.SignerCertificate.Subject
+              if ($sig.Status -ne 'Valid') { Write-Output "  ERROR: status is $($sig.Status)"; $failed = $true }
+              if (-not $sig.TimeStamperCertificate) { Write-Output '  ERROR: no RFC3161 countersignature'; $failed = $true }
+          }
+          if ($failed) { Write-Error 'signature verification failed'; exit 1 }
+
       - name: Package
         shell: powershell
         run: |
@@ -40,6 +87,16 @@ jobs:
               "$((Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLower())  $($_.Name)"
           } | Set-Content dist\SHA256SUMS.txt -Encoding ascii
           Get-Content dist\SHA256SUMS.txt
+
+      # Renders packaging/winget/*.yaml with this version's URLs and hashes.
+      # Uploaded as a release asset; submission to microsoft/winget-pkgs stays
+      # a deliberate manual step (see packaging/winget/README.md).
+      - name: Render winget manifests
+        shell: powershell
+        run: |
+          $version = "${{ github.ref_name }}".TrimStart('v')
+          .\packaging\winget\render.ps1 -Version $version -DistDir dist -OutDir dist\winget
+          Compress-Archive -Path dist\winget\* -DestinationPath dist\winget-manifests.zip
 
       - name: Create GitHub release
         shell: powershell

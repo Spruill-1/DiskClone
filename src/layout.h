@@ -38,6 +38,12 @@ namespace DiskClone
         bool newIds{ false };
         bool force{ false };
         bool dryRun{ false };
+
+        // Cross-machine options. Both modify the clone's contents, so both
+        // require newIds (only that mode can mount the clone) — enforced in
+        // BuildClonePlan.
+        bool stripOem{ false };            // rename the source vendor's reset payload aside
+        std::wstring driversPath;          // harvested driver set to stage into the clone
     };
 
     struct ClonePlan
@@ -48,6 +54,7 @@ namespace DiskClone
         std::vector<PlannedPartition> parts;   // in on-disk (source) order
         uint64_t requiredTargetBytes{ 0 };
         uint64_t totalCopyBytes{ 0 };          // upper bound (bitmap parts count full length)
+        size_t driverInfCount{ 0 };            // .inf files found under opts.driversPath
 
         // Identity to stamp on the target.
         GUID targetGptDiskId{};
@@ -63,6 +70,15 @@ namespace DiskClone
 
     // Renders the plan as a human-readable table.
     void PrintPlan(const ClonePlan& plan);
+
+    // True for a dedicated Windows recovery partition (GPT WinRE type / MBR 0x27).
+    bool IsRecoveryPartition(const ClonePlan& plan, const PlannedPartition& partition);
+
+    // True when the clone's copied ReAgent.xml will no longer locate WinRE.
+    // ReAgent.xml pins the recovery environment by (disk identity, absolute
+    // byte offset), so either restamping the identity (--new-ids) or moving
+    // the recovery partition (--expand) invalidates it.
+    bool RecoveryRegistrationInvalidated(const ClonePlan& plan);
 
     // Serializes the target DRIVE_LAYOUT_INFORMATION_EX for SET_DRIVE_LAYOUT_EX.
     std::vector<uint8_t> BuildTargetLayoutBuffer(const ClonePlan& plan);

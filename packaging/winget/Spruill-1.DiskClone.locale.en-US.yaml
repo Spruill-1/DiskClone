@@ -1,0 +1,32 @@
+# yaml-language-server: $schema=https://aka.ms/winget-manifest.defaultLocale.1.6.0.schema.json
+# Template - placeholders are filled in by render.ps1 during the release workflow.
+
+PackageIdentifier: Spruill-1.DiskClone
+PackageVersion: __VERSION__
+PackageLocale: en-US
+Publisher: Spruill1
+PublisherUrl: https://github.com/Spruill-1
+PublisherSupportUrl: https://github.com/Spruill-1/DiskClone/issues
+PackageName: diskclone
+PackageUrl: https://github.com/Spruill-1/DiskClone
+License: MIT
+LicenseUrl: https://github.com/Spruill-1/DiskClone/blob/main/LICENSE
+ShortDescription: Clone physical disks on Windows while preserving bootability.
+Description: >-
+  A minimal native C++ CLI utility for cloning physical disks on Windows while
+  preserving bootability, built exclusively on inbox Microsoft APIs. The running
+  system disk is snapshotted with VSS and copied consistently, NTFS volumes copy
+  only allocated clusters, and both GPT/UEFI and MBR/BIOS disks stay bootable.
+  Requires an elevated prompt.
+Moniker: diskclone
+Tags:
+- backup
+- clone
+- disk
+- migration
+- nvme
+- ssd
+- vss
+ReleaseNotesUrl: https://github.com/Spruill-1/DiskClone/releases/tag/v__VERSION__
+ManifestType: defaultLocale
+ManifestVersion: 1.6.0

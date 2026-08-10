@@ -17,6 +17,7 @@
     <ClCompile Include="vss.cpp"><Filter>Source Files</Filter></ClCompile>
     <ClCompile Include="copy.cpp"><Filter>Source Files</Filter></ClCompile>
     <ClCompile Include="bootfix.cpp"><Filter>Source Files</Filter></ClCompile>
+    <ClCompile Include="migrate.cpp"><Filter>Source Files</Filter></ClCompile>
   </ItemGroup>
   <ItemGroup>
     <ClInclude Include="util.h"><Filter>Header Files</Filter></ClInclude>
@@ -27,5 +28,6 @@
     <ClInclude Include="vss.h"><Filter>Header Files</Filter></ClInclude>
     <ClInclude Include="copy.h"><Filter>Header Files</Filter></ClInclude>
     <ClInclude Include="bootfix.h"><Filter>Header Files</Filter></ClInclude>
+    <ClInclude Include="migrate.h"><Filter>Header Files</Filter></ClInclude>
   </ItemGroup>
 </Project>

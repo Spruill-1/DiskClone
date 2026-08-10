@@ -1,4 +1,5 @@
 #include "layout.h"
+#include "migrate.h"
 
 #include <winioctl.h>
 #include <objbase.h>
@@ -147,11 +148,25 @@ namespace DiskClone
             }
         }
 
+        // Validate the harvested driver set before any destructive work, so a
+        // mistyped --drivers path costs nothing.
+        size_t driverInfCount = 0;
+        if (!opts.driversPath.empty())
+        {
+            driverInfCount = CountDriverInfs(opts.driversPath);
+            if (driverInfCount == 0)
+            {
+                Refuse(L"--drivers: no .inf files found under " + opts.driversPath +
+                    L" - point it at a directory produced by 'diskclone harvest-drivers'");
+            }
+        }
+
         ClonePlan plan;
         plan.opts = opts;
         plan.sourceDisk = *sourceDisk;
         plan.targetDisk = *targetDisk;
         plan.sourceIsLive = sourceDisk->isSystemDisk;
+        plan.driverInfCount = driverInfCount;
 
         // Sniff filesystems through a read handle on the source disk. BitLocker
         // (on OR suspended) is refused here: volsnap sits above fvevol, so a
@@ -364,21 +379,69 @@ namespace DiskClone
         return layoutBuffer;
     }
 
+    bool IsRecoveryPartition(const ClonePlan& plan, const PlannedPartition& partition)
+    {
+        return plan.sourceDisk.style == PARTITION_STYLE_GPT
+            ? IsEqualGUID(partition.src.gptType, kWinReType)
+            : partition.src.mbrType == 0x27;
+    }
+
+    // ReAgent.xml locates WinRE by disk identity plus a raw byte offset, e.g.
+    //
+    //   <WinreLocation path="\Recovery\WindowsRE" id="0"
+    //                  offset="1998238777344" guid="{b0623cce-...}"/>
+    //
+    // where guid is the GPT DISK GUID (not the partition's). The clone gets a
+    // byte-for-byte copy of that file, so it goes stale when --new-ids
+    // restamps the identity or --expand relocates the recovery partition.
+    // WinRE inside the Windows partition survives --expand (that partition
+    // grows in place rather than moving) but not --new-ids.
+    bool RecoveryRegistrationInvalidated(const ClonePlan& plan)
+    {
+        if (plan.opts.newIds) { return true; }
+        for (const auto& planned : plan.parts)
+        {
+            if (planned.targetOffset != planned.src.offset && IsRecoveryPartition(plan, planned))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
     void PrintPlan(const ClonePlan& plan)
     {
-        wprintf(L"\nClone plan: disk %d -> disk %d%s%s\n",
-            plan.opts.source, plan.opts.target,
-            plan.opts.expand ? L"  [--expand]" : L"",
-            plan.opts.newIds ? L"  [--new-ids]" : L"");
+        std::wstring flags;
+        if (plan.opts.expand) { flags += L"  [--expand]"; }
+        if (plan.opts.newIds) { flags += L"  [--new-ids]"; }
+        if (plan.opts.stripOem) { flags += L"  [--strip-oem]"; }
+        if (!plan.opts.driversPath.empty()) { flags += L"  [--drivers]"; }
+        wprintf(L"\nClone plan: disk %d -> disk %d%s\n",
+            plan.opts.source, plan.opts.target, flags.c_str());
         wprintf(L"  Source: %s, %s, %s%s\n",
             plan.sourceDisk.model.c_str(), FormatBytes(plan.sourceDisk.size).c_str(),
             plan.sourceDisk.style == PARTITION_STYLE_GPT ? L"GPT" : L"MBR",
             plan.sourceIsLive ? L" (RUNNING SYSTEM - VSS snapshot will be used)" : L"");
         wprintf(L"  Target: %s, %s  ** ALL DATA WILL BE DESTROYED **\n",
             plan.targetDisk.model.c_str(), FormatBytes(plan.targetDisk.size).c_str());
-        wprintf(L"  Identity: %s\n\n",
+        wprintf(L"  Identity: %s\n",
             plan.opts.newIds ? L"new disk/partition IDs + bcdboot repair"
                              : L"preserved (swap disks before first boot from clone)");
+        if (plan.opts.stripOem)
+        {
+            wprintf(L"  OEM reset payload: Recovery\\Customizations, Recovery\\OEM and\n"
+                    L"                     Recovery\\AutoApply renamed aside on the clone (reversible),\n"
+                    L"                     so 'Reset this PC' there yields clean Windows.\n");
+        }
+
+        if (!plan.opts.driversPath.empty())
+        {
+            wprintf(L"  Drivers: staging %zu driver package(s) from %s\n",
+                plan.driverInfCount, plan.opts.driversPath.c_str());
+        }
+
+        wprintf(L"\n");
         wprintf(L"  %-4s %-9s %-13s %-13s %-13s %-13s %-7s %s\n",
             L"#", L"Kind", L"Src offset", L"Src size", L"Tgt offset", L"Tgt size", L"FS", L"Copy");
         for (size_t i = 0; i < plan.parts.size(); ++i)
@@ -395,5 +458,22 @@ namespace DiskClone
         }
 
         wprintf(L"\n");
+        if (RecoveryRegistrationInvalidated(plan))
+        {
+            if (plan.opts.newIds)
+            {
+                wprintf(L"  Recovery: the clone's WinRE registration will be re-pointed automatically\n"
+                        L"            (reagentc /setreimage).\n\n");
+            }
+            else
+            {
+                wprintf(L"  Recovery: the recovery partition moves, so the clone's WinRE registration\n"
+                        L"            (which pins WinRE by disk ID + byte offset) will be stale.\n"
+                        L"            'Reset this PC' and Advanced Startup will not find the recovery\n"
+                        L"            environment until you run, after the first boot from the clone:\n"
+                        L"              reagentc /disable\n"
+                        L"              reagentc /enable\n\n");
+            }
+        }
     }
 }

@@ -1,13 +1,20 @@
 # End-to-end clone test against scratch VHDX disks — no physical disk is ever
 # touched. For each partition style (GPT, MBR):
 #   1. Create + attach a 2 GiB source and 4 GiB target VHDX via inbox diskpart.
-#   2. Partition the source (GPT: MSR + NTFS data; MBR: active NTFS primary),
-#      write random test files, and record their SHA-256 hashes.
+#   2. Partition the source (GPT: MSR + NTFS data + trailing WinRE-typed
+#      recovery; MBR: active NTFS primary), write random test files, and record
+#      their SHA-256 hashes.
 #   3. Run `diskclone clone --expand --force` between the two virtual disks.
 #   4. Verify: identity preservation (GPT disk GUID / MBR signature + sector-0
-#      bootstrap), partition table equality, data-partition expansion, file
-#      hashes on the mounted clone, the deferred `extend filesystem` step, and
-#      a clean chkdsk.
+#      bootstrap), partition table equality, relocation of trailing partitions
+#      to the disk end with their contents intact, data-partition expansion,
+#      file hashes on the mounted clone, the WinRE re-registration guidance,
+#      the deferred `extend filesystem` step, and a clean chkdsk.
+#
+# The GPT round's trailing recovery partition is what exercises --expand's
+# relocation logic: the partition must move to the disk end byte-for-byte, and
+# because ReAgent.xml pins WinRE by (disk id, byte offset), the tool must tell
+# the user to re-register it.
 #
 # Requires elevation (the tool itself demands it); GitHub Actions Windows
 # runners already run elevated. Exit code 0 = all assertions passed.
@@ -19,6 +26,9 @@ param(
 
 $ErrorActionPreference = 'Stop'
 $ExePath = (Resolve-Path $ExePath).Path
+
+$msrType = '{e3c9e316-0b5c-4db8-817d-f92df00215ae}'
+$winreType = '{de94bba4-06d1-4d40-a16a-bfd50179d6ac}'
 
 # Prefer RUNNER_TEMP on CI: the default TEMP there contains 8.3 short-name
 # segments (RUNNER~1), which mount-point APIs reject as "not valid".
@@ -57,6 +67,22 @@ function Find-VhdDisk([string]$VhdPath) {
     return $null
 }
 
+# Whether automount assigns a cloned volume a drive letter is nondeterministic
+# across environments and even across runs — so take whatever access path
+# already exists, and only add a folder mount point when there is none.
+# diskpart, chkdsk, and Get-Volume -FilePath all accept mount-point paths.
+function Get-MountRoot($DiskNumber, $Partition, [string]$Tag) {
+    $letterPath = @($Partition.AccessPaths) | Where-Object { $_ -match '^[A-Za-z]:\\$' } | Select-Object -First 1
+    if ($letterPath) {
+        return [pscustomobject]@{ Root = $letterPath.TrimEnd('\'); Selector = $letterPath.Substring(0, 1) }
+    }
+
+    $mountDir = Join-Path $WorkDir "mnt-$Tag"
+    New-Item -ItemType Directory -Force $mountDir | Out-Null
+    Add-PartitionAccessPath -DiskNumber $DiskNumber -PartitionNumber $Partition.PartitionNumber -AccessPath $mountDir
+    return [pscustomobject]@{ Root = $mountDir; Selector = "`"$mountDir`"" }
+}
+
 function Invoke-CloneRound([string]$Style) {
     Write-Output "===== ROUND: $Style ====="
     $sourceVhd = Join-Path $WorkDir "clonesrc-$Style.vhdx"
@@ -88,10 +114,15 @@ attach vdisk
 
         Initialize-Disk -Number $sourceDisk.Number -PartitionStyle $Style
         if ($Style -eq 'GPT') {
-            New-Partition -DiskNumber $sourceDisk.Number -GptType '{e3c9e316-0b5c-4db8-817d-f92df00215ae}' -Size 16MB | Out-Null
-            $partition = New-Partition -DiskNumber $sourceDisk.Number -UseMaximumSize -AssignDriveLetter
+            New-Partition -DiskNumber $sourceDisk.Number -GptType $msrType -Size 16MB | Out-Null
+            # Sized (not UseMaximumSize) so a trailing recovery partition fits:
+            # --expand must relocate that one to the disk end and grow this one
+            # into the gap it leaves behind.
+            $partition = New-Partition -DiskNumber $sourceDisk.Number -Size 1GB -AssignDriveLetter
+            $recoveryPartition = New-Partition -DiskNumber $sourceDisk.Number -GptType $winreType -Size 300MB -AssignDriveLetter
         } else {
             $partition = New-Partition -DiskNumber $sourceDisk.Number -UseMaximumSize -IsActive -AssignDriveLetter
+            $recoveryPartition = $null
         }
         $volume = Format-Volume -Partition $partition -FileSystem NTFS -NewFileSystemLabel "SRC$Style" -Confirm:$false
         $sourceLetter = $volume.DriveLetter
@@ -107,16 +138,49 @@ attach vdisk
         $sourceHashes = Get-ChildItem "${sourceLetter}:\data" | Get-FileHash -Algorithm SHA256 | Sort-Object Path
         try { Write-VolumeCache -DriveLetter $sourceLetter } catch { }
 
+        # Stand in for a real WinRE image: the point is that a relocated
+        # partition's bytes survive the move exactly.
+        $recoveryHash = $null
+        if ($recoveryPartition) {
+            Format-Volume -Partition $recoveryPartition -FileSystem NTFS -NewFileSystemLabel 'WINRE' -Confirm:$false | Out-Null
+            Update-HostStorageCache -ErrorAction SilentlyContinue
+            # Do not assume a recovery-typed partition gets a drive letter —
+            # go through the same access-path fallback used for the clone.
+            $recoveryPartition = Get-Partition -DiskNumber $sourceDisk.Number -PartitionNumber $recoveryPartition.PartitionNumber
+            $srcRecoveryMount = Get-MountRoot $sourceDisk.Number $recoveryPartition "$Style-src-re"
+            $winreDir = Join-Path $srcRecoveryMount.Root 'Recovery\WindowsRE'
+            New-Item -ItemType Directory -Path $winreDir -Force | Out-Null
+            $wimBytes = New-Object byte[] (32MB)
+            $random.NextBytes($wimBytes)
+            [System.IO.File]::WriteAllBytes((Join-Path $winreDir 'winre.wim'), $wimBytes)
+            $recoveryHash = (Get-FileHash (Join-Path $winreDir 'winre.wim') -Algorithm SHA256).Hash
+            if ($srcRecoveryMount.Selector -match '^[A-Za-z]$') {
+                try { Write-VolumeCache -DriveLetter $srcRecoveryMount.Selector } catch { }
+            }
+            Write-Output "source recovery volume: $($srcRecoveryMount.Root)"
+        }
+
         $sourceParts = Get-Partition -DiskNumber $sourceDisk.Number | Sort-Object Offset |
             Select-Object Offset, Size, Type, GptType, Guid, IsActive, MbrType
         $sourceDiskInfo = Get-Disk -Number $sourceDisk.Number
 
         Write-Output "--- running diskclone ($Style) ---"
-        cmd /c "`"$ExePath`" clone --source $($sourceDisk.Number) --target $($targetDisk.Number) --expand --force 2>&1" | ForEach-Object { "$_" }
+        $cloneOutput = cmd /c "`"$ExePath`" clone --source $($sourceDisk.Number) --target $($targetDisk.Number) --expand --force 2>&1"
         $exitCode = $LASTEXITCODE
+        $cloneOutput | ForEach-Object { "$_" }
         Write-Output "--- diskclone exit: $exitCode ---"
         Check "[$Style] clone exit code 0" ($exitCode -eq 0)
         if ($exitCode -ne 0) { throw "clone failed" }
+
+        # ReAgent.xml pins WinRE by (disk id, byte offset), so a relocated
+        # recovery partition must produce re-registration guidance — and a
+        # layout with nothing relocated must NOT (no crying wolf).
+        $cloneText = ($cloneOutput -join "`n")
+        if ($recoveryPartition) {
+            Check "[$Style] WinRE re-registration guidance printed" ($cloneText -match 'reagentc /enable')
+        } else {
+            Check "[$Style] no WinRE guidance when nothing relocated" ($cloneText -notmatch 'reagentc')
+        }
 
         if ($Style -eq 'MBR') {
             $sourceSector = Read-Sector0 $sourceDisk.Number
@@ -147,39 +211,35 @@ attach vdisk
         for ($i = 0; $i -lt @($sourceParts).Count; $i++) {
             $src = @($sourceParts)[$i]; $tgt = @($targetParts)[$i]
             if ($Style -eq 'GPT') {
-                Check "[$Style] partition $i offset+type+guid" (
-                    $tgt.Offset -eq $src.Offset -and "$($tgt.GptType)" -eq "$($src.GptType)" -and "$($tgt.Guid)" -eq "$($src.Guid)")
+                Check "[$Style] partition $i type+guid" (
+                    "$($tgt.GptType)" -eq "$($src.GptType)" -and "$($tgt.Guid)" -eq "$($src.Guid)")
+                if ("$($src.GptType)" -eq $winreType) {
+                    # Relocated to the disk end, same size, contents unchanged.
+                    Check "[$Style] recovery partition moved toward the disk end" ($tgt.Offset -gt $src.Offset)
+                    Check "[$Style] recovery partition size unchanged" ($tgt.Size -eq $src.Size)
+                    Check "[$Style] recovery partition packed at the disk end" (
+                        ($tgt.Offset + $tgt.Size) -gt ($targetDiskInfo.Size - 5MB))
+                } else {
+                    Check "[$Style] partition $i offset preserved" ($tgt.Offset -eq $src.Offset)
+                }
             } else {
                 Check "[$Style] partition $i offset+type+active" (
                     $tgt.Offset -eq $src.Offset -and $tgt.MbrType -eq $src.MbrType -and $tgt.IsActive -eq $src.IsActive)
             }
         }
-        $lastSource = @($sourceParts)[-1]; $lastTarget = @($targetParts)[-1]
-        Check "[$Style] data partition expanded" ($lastTarget.Size -gt $lastSource.Size)
-        Write-Output "data partition: $([math]::Round($lastSource.Size/1MB))MB -> $([math]::Round($lastTarget.Size/1MB))MB"
 
-        # Mount the clone's data partition at a folder mount point instead of
-        # relying on a drive letter — automount behavior varies wildly across
-        # environments (letters arrive late or never on CI images), while an
-        # explicit Add-PartitionAccessPath is deterministic. diskpart, chkdsk,
-        # and Get-Volume -FilePath all accept mount-point paths directly.
-        # Whether automount assigns the clone's volume a drive letter is
-        # nondeterministic across environments and even across runs — so take
-        # whatever access path already exists, and only add a folder mount
-        # point when there is none.
+        # The data partition is the one --expand grows; pick it by size rather
+        # than position, since a trailing recovery partition now sits last.
+        $srcData = @($sourceParts) | Sort-Object Size | Select-Object -Last 1
+        $tgtData = @($targetParts) | Sort-Object Size | Select-Object -Last 1
+        Check "[$Style] data partition expanded" ($tgtData.Size -gt $srcData.Size)
+        Write-Output "data partition: $([math]::Round($srcData.Size/1MB))MB -> $([math]::Round($tgtData.Size/1MB))MB"
+
         Update-HostStorageCache -ErrorAction SilentlyContinue
-        $dataPartition = Get-Partition -DiskNumber $targetDisk.Number | Sort-Object Offset | Select-Object -Last 1
-        $letterPath = @($dataPartition.AccessPaths) | Where-Object { $_ -match '^[A-Za-z]:\\$' } | Select-Object -First 1
-        if ($letterPath) {
-            $mountRoot = $letterPath.TrimEnd('\')                       # "F:"
-            $diskpartSelector = $mountRoot.Substring(0, 1)              # "F"
-        } else {
-            $mountDir = Join-Path $WorkDir "mnt-$Style"
-            New-Item -ItemType Directory -Force $mountDir | Out-Null
-            Add-PartitionAccessPath -DiskNumber $targetDisk.Number -PartitionNumber $dataPartition.PartitionNumber -AccessPath $mountDir
-            $mountRoot = $mountDir
-            $diskpartSelector = "`"$mountDir`""
-        }
+        $dataPartition = Get-Partition -DiskNumber $targetDisk.Number | Sort-Object Size | Select-Object -Last 1
+        $dataMount = Get-MountRoot $targetDisk.Number $dataPartition $Style
+        $mountRoot = $dataMount.Root
+        $diskpartSelector = $dataMount.Selector
 
         $mounted = Test-Path (Join-Path $mountRoot 'data')
         Write-Output "clone mounted at: $mountRoot"
@@ -193,6 +253,20 @@ attach vdisk
         Check "[$Style] file count matches" (@($targetHashes).Count -eq @($sourceHashes).Count)
         for ($i = 0; $i -lt @($sourceHashes).Count; $i++) {
             Check "[$Style] hash file$($i+1)" (@($targetHashes)[$i].Hash -eq @($sourceHashes)[$i].Hash)
+        }
+
+        # The relocated partition's payload must survive the move byte-for-byte.
+        if ($recoveryHash) {
+            $clonedRecovery = Get-Partition -DiskNumber $targetDisk.Number | Sort-Object Offset | Select-Object -Last 1
+            $recoveryMount = Get-MountRoot $targetDisk.Number $clonedRecovery "$Style-re"
+            $wimPath = Join-Path $recoveryMount.Root 'Recovery\WindowsRE\winre.wim'
+            if (Test-Path $wimPath) {
+                Check "[$Style] relocated recovery payload intact" (
+                    (Get-FileHash $wimPath -Algorithm SHA256).Hash -eq $recoveryHash)
+            } else {
+                Check "[$Style] relocated recovery payload intact" $false
+                Write-Output "diagnostics: recovery access paths: $($clonedRecovery.AccessPaths -join ', ')"
+            }
         }
 
         $volumeSizeBefore = (Get-Volume -FilePath ($mountRoot + '\')).Size
@@ -214,7 +288,9 @@ attach vdisk
             try { Remove-Item $vhd -Force -ErrorAction SilentlyContinue } catch { }
         }
 
-        try { Remove-Item (Join-Path $WorkDir "mnt-$Style") -Force -Recurse -ErrorAction SilentlyContinue } catch { }
+        foreach ($tag in @($Style, "$Style-re", "$Style-src-re")) {
+            try { Remove-Item (Join-Path $WorkDir "mnt-$tag") -Force -Recurse -ErrorAction SilentlyContinue } catch { }
+        }
     }
 }
 

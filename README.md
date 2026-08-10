@@ -27,6 +27,8 @@ Run from an elevated prompt (the manifest enforces this).
 ```
 diskclone list
 diskclone clone --source N --target N [--expand] [--new-ids] [--force] [--dry-run]
+                                      [--strip-oem] [--drivers DIR]
+diskclone harvest-drivers DIR
 diskclone help
 diskclone completion powershell
 ```
@@ -51,10 +53,12 @@ Add-Content $PROFILE '. "$HOME\diskclone-completion.ps1"'
 |---|---|
 | `--source N` | Source physical disk number (see `diskclone list`) |
 | `--target N` | Target physical disk number — **all data on it is destroyed** |
-| `--expand` | Grow the Windows partition to fill a larger target; trailing partitions (e.g. WinRE) are relocated to the end of the disk |
+| `--expand` | Grow the Windows partition to fill a larger target; trailing partitions (e.g. WinRE) are relocated to the end of the disk (see [Recovery environment](#recovery-environment-winre)) |
 | `--new-ids` | Stamp fresh disk/partition IDs and rebuild the BCD with `bcdboot` so source and clone can stay connected side by side |
 | `--force` | Skip the interactive confirmation (scripting) |
 | `--dry-run` | Print the clone plan and exit without touching anything |
+| `--strip-oem` | Rename the source vendor's push-button-reset payload aside on the clone, so "Reset this PC" there yields clean Windows (requires `--new-ids`) |
+| `--drivers DIR` | Stage a harvested driver set into the clone so the destination machine's hardware is matched at first boot (requires `--new-ids`) |
 
 ### The two identity modes
 
@@ -66,11 +70,118 @@ drives, and boot — firmware forces its boot disk online automatically. If you 
 boot from the clone (the partition was already grown; this grows the filesystem into it).
 
 **`--new-ids`:** the clone gets a fresh identity, is brought online immediately,
-`bcdboot` rebuilds its boot files, the clone's `MountedDevices` registry map is
+`bcdboot` rebuilds its boot files, the clone's WinRE registration is re-pointed
+with `reagentc /setreimage`, the clone's `MountedDevices` registry map is
 reset (so the boot volume reclaims C: at first boot despite the new partition
 IDs), and the filesystem extension happens automatically. Both disks remain
-usable side by side. If you later boot the clone, WinRE may need re-registration
-there: `reagentc /disable && reagentc /enable`.
+usable side by side.
+
+### Recovery environment (WinRE)
+
+Windows locates the recovery environment through `ReAgent.xml`, which pins it by
+**disk identity plus an absolute byte offset**:
+
+```xml
+<WinreLocation path="\Recovery\WindowsRE" id="0"
+               offset="1998238777344" guid="{b0623cce-0965-44ed-a3fb-dd89735e99a2}"/>
+```
+
+where `guid` is the *disk* GUID. The clone receives a byte-for-byte copy of that
+file, so the registration goes stale whenever the clone changes either half of
+that pair — `--new-ids` restamps the identity, and `--expand` relocates the
+recovery partition. Left unrepaired, **"Reset this PC" and Advanced Startup fail
+to find the recovery environment**, while everything else about the clone boots
+and runs normally, which makes it easy to miss.
+
+diskclone detects this and says so in the plan (including under `--dry-run`):
+
+- **`--new-ids`** repairs it automatically with inbox
+  `reagentc /setreimage /path <recovery>:\Recovery\WindowsRE /target <clone>:\Windows`.
+- **Default mode** cannot: re-pointing means mounting the clone, which means
+  bringing a disk online while it still carries the source's identity — and
+  Windows resolves a duplicate identity by rewriting one of the two disks,
+  destroying the true clone. So it prints the two commands to run once after the
+  first boot from the clone instead:
+
+  ```
+  reagentc /disable
+  reagentc /enable
+  ```
+
+### Cloning into a different machine
+
+A clone is faithful, which is exactly the problem when the destination is a
+*different* machine. **This is not supported.** It may well boot — it has, across
+two different vendors' Snapdragon laptops — while leaving three layers
+mismatched, none of which a block-level cloner can fix:
+
+- **Windows activation does not travel.** A digital license is bound to the
+  source machine's hardware, and OEM licenses live in the destination's UEFI
+  firmware (the MSDM ACPI table), where a *clean install* picks them up
+  automatically. A clone does not: it arrives carrying the source machine's
+  installed product key and activation state, and will not spontaneously adopt
+  the destination's firmware key.
+- **OEM push-button-reset payload.** `C:\Recovery\Customizations\*.ppkg` and
+  `C:\Recovery\OEM\` are the source vendor's factory provisioning. They live
+  **inside the Windows partition**, and "Reset this PC" re-applies them —
+  *including with Cloud Download*, which replaces the Windows bits from
+  Microsoft but deliberately re-applies local OEM customization, because
+  push-button reset restores a machine to factory state and factory includes
+  the OEM layer. Observed in practice: a cloud-download reset on vendor B's
+  laptop reinstated vendor A's utilities. Excluding the OEM recovery
+  *partition* would not prevent this; the payload is not in a partition that
+  can be excluded.
+- **Platform/firmware partitions.** On ARM64 (Qualcomm) machines most of the
+  partition table is device-specific boot firmware — a dozen or more small
+  partitions ahead of the ESP. diskclone copies them faithfully, which
+  cross-model means one vendor's platform firmware on another's hardware.
+
+The supported path for moving a *set-up Windows* to a new machine remains a
+clean install on the destination plus a data/settings migration, and
+`sysprep /generalize` is the rigorous way to move an install across hardware —
+at the cost of OOBE, a new profile, and an activation reset, which throws away
+most of what you were trying to keep.
+
+If you clone anyway, `--strip-oem` and `--drivers` address the second and third
+problems above. Both edit the clone's *contents*, so both require `--new-ids`:
+that is the only mode that can mount the clone (see
+[Recovery environment](#recovery-environment-winre) for why).
+
+The two steps run on **different machines**, so install diskclone on both —
+each gets the build for its own architecture, and nothing has to be carried
+around. The only thing that travels between them is the exported driver folder
+itself, on a USB drive or a network share.
+
+**1. On the DESTINATION machine**, while it still boots its own image and
+before its disk is replaced, harvest its drivers:
+
+```
+diskclone harvest-drivers D:\NewMachineDrivers
+```
+
+This runs inbox `pnputil /export-driver *`, pulling every third-party package
+out of that machine's driver store — everything its OEM and Windows Update
+installed for that hardware.
+
+**2. On the SOURCE machine**, clone to the new disk, staging those drivers and
+dropping the source's OEM payload:
+
+```
+diskclone clone --source 0 --target 1 --new-ids --expand ^
+                --strip-oem --drivers D:\NewMachineDrivers
+```
+
+`--drivers` stages the set with inbox `DISM /Add-Driver /Recurse` against the
+offline clone, so first boot on the new hardware matches real drivers instead
+of falling back to inbox generics and waiting on Windows Update. `--strip-oem`
+renames `Recovery\Customizations`, `Recovery\OEM` and `Recovery\AutoApply`
+aside (to `*.diskclone-bak` — reversible, never deleted); `Recovery\WindowsRE`
+is deliberately untouched.
+
+The empty-directory case is refused at plan time, before anything is written.
+Note that `--strip-oem` governs what a *future* reset re-applies; it does not
+uninstall OEM software already present in the cloned image. And none of this
+addresses activation.
 
 ## Exit codes
 
@@ -124,16 +235,75 @@ the clone fails; a mounted, writable volume is never silently copied.
 - `pagefile.sys`/`swapfile.sys`/`hiberfil.sys` contents are excluded by VSS and arrive
   as zeroed clusters — harmless; Windows recreates them.
 - Cloning between disks with different logical sector sizes is refused.
+- Cloning into a *different* machine is unsupported. `--strip-oem` and
+  `--drivers` mitigate the OEM-payload and driver halves of the problem;
+  activation and (on ARM64) the platform firmware partitions are not addressed.
+  See [Cloning into a different machine](#cloning-into-a-different-machine).
+- In default identity mode a relocated recovery partition needs one manual
+  `reagentc /disable && reagentc /enable` after first boot; only `--new-ids`
+  can repair it automatically.
 
 ## Installing
 
-Planned distribution is via winget as a portable package:
+Distribution is via winget as a portable package:
 
 ```
-winget install diskclone
+winget install Spruill-1.DiskClone
 ```
 
 (Not yet published — until then, build from source or grab a GitHub release.)
+
+This installs a shim into `%LOCALAPPDATA%\Microsoft\WinGet\Links`, which is on
+`PATH`. Because the app manifest requests `requireAdministrator`, **every**
+invocation raises a UAC prompt — including read-only ones like `diskclone list`.
+That is expected: the tool cannot open `\\.\PhysicalDriveN` at all without
+elevation. It is also why `diskclone completion powershell` resolves disk
+numbers through WMI rather than by calling diskclone, so pressing Tab never
+prompts.
+
+Manifest templates and the submission process live in
+[`packaging/winget/`](packaging/winget/README.md).
+
+## Signing
+
+Released binaries are Authenticode-signed with **Azure Artifact Signing**
+(renamed from Trusted Signing in January 2026) as part of the release workflow,
+using OIDC federated credentials — no signing secret is stored in the
+repository. Configuration lives in the repository's Actions settings rather than
+in the workflow file:
+
+| Kind | Name | Purpose |
+|---|---|---|
+| Secret | `AZURE_CLIENT_ID` | App registration backing the federated credential |
+| Secret | `AZURE_TENANT_ID` | Entra tenant |
+| Secret | `AZURE_SUBSCRIPTION_ID` | Subscription holding the signing account |
+| Variable | `AZURE_SIGNING_ENDPOINT` | Regional endpoint, e.g. `https://eus.codesigning.azure.net/` |
+| Variable | `AZURE_SIGNING_ACCOUNT` | Artifact Signing account name |
+| Variable | `AZURE_CERT_PROFILE` | Certificate profile name |
+
+The app registration needs the **Artifact Signing Certificate Profile Signer**
+role on the certificate profile, plus a federated credential scoped to this
+repository; the workflow declares `id-token: write` for OIDC.
+
+Two properties the workflow enforces rather than assumes:
+
+- **Timestamping.** Artifact Signing issues short-lived certificates (~72
+  hours), so every signature is countersigned via
+  `http://timestamp.acs.microsoft.com`. Without that a release stops validating
+  within days of publication while looking perfectly fine on the day it was cut.
+  `timestamp-rfc3161` is therefore set explicitly rather than left to the
+  action's default.
+- **Order.** Build → sign → zip → hash. The signature lives inside the `.exe`,
+  so hashing before signing would publish — and have winget pin — the hash of an
+  unsigned binary.
+
+A verification step then fails the release outright if `Get-AuthenticodeSignature`
+reports anything other than `Valid`, or if the RFC3161 countersignature is
+missing.
+
+Note that SmartScreen reputation is independent of signature validity: a new
+publisher identity accrues reputation over time, so early downloads may still
+warn even when the signature is good.
 
 ## Building
 
@@ -148,6 +318,23 @@ msbuild DiskClone.sln /p:Configuration=Release /p:Platform=ARM64
 
 Static CRT (`/MT`), C++20, `/W4 /WX`, single self-contained `diskclone.exe` per platform.
 
+Both architectures are shipped because **there is no universal binary** — run the
+build native to the machine. diskclone resolves the inbox tools it invokes
+(`bcdboot`, `reagentc`, `dism`, `pnputil`) through `GetSystemDirectory`, and an
+emulated process runs under WOW64, where that path redirects to `SysWOW64`. On
+ARM64 Windows that directory contains no `bcdboot.exe` and no `pnputil.exe` at
+all, and its `dism.exe`/`reagentc.exe` are x86:
+
+```
+System32  : bcdboot.exe=ARM64  reagentc.exe=ARM64  dism.exe=ARM64  pnputil.exe=ARM64
+SysWOW64  : bcdboot.exe=MISSING  reagentc.exe=x86  dism.exe=x86  pnputil.exe=MISSING
+```
+
+So the x64 build under ARM64 emulation would fail every shell-out: `--new-ids`
+finalization, the WinRE re-point, `harvest-drivers`, and `--drivers`. This is
+also why a multi-machine workflow installs diskclone on each machine rather
+than carrying one binary between them.
+
 ## Design notes
 
 - The target's final partition table (including `--expand` sizes) is authored in a single
@@ -159,6 +346,11 @@ Static CRT (`/MT`), C++20, `/W4 /WX`, single self-contained `diskclone.exe` per 
   volume handle — it is reconstructed from sector 0, of which it is by definition a copy).
 - MBR targets get the source's 440-byte bootstrap spliced into sector 0 while keeping
   the freshly written partition table, signature, and `0x55AA`.
+- `ReAgent.xml` locates WinRE by GPT disk GUID plus absolute byte offset, so any
+  clone that moves the recovery partition or restamps the disk identity
+  invalidates it. Repair goes through inbox `reagentc /setreimage`, which is
+  designed for offline images — the same reasoning that puts `bcdboot` rather
+  than hand-written BCD hives in `--new-ids`.
 - The target disk is set offline (persist) for the copy, which both permits raw writes
   and prevents automount interference; devices that reject the offline attribute fall
   back to per-volume lock/dismount with held handles.

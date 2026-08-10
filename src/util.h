@@ -152,6 +152,51 @@ namespace DiskClone
         return formatted;
     }
 
+    // -----------------------------------------------------------------------
+    // Inbox tool invocation
+    // -----------------------------------------------------------------------
+
+    // Absolute path to an inbox executable. Always resolved through
+    // GetSystemDirectory rather than PATH: these run elevated, so picking up a
+    // same-named binary from somewhere else would be a privilege-escalation
+    // hole.
+    //
+    // This also makes diskclone architecture-native by requirement, not just by
+    // preference. An emulated process runs under WOW64, where System32 lookups
+    // redirect to SysWOW64 — and on ARM64 Windows that directory has no
+    // bcdboot.exe and no pnputil.exe at all (its dism.exe and reagentc.exe are
+    // x86). So the x64 build running under ARM64 emulation would fail every
+    // shell-out this function feeds: --new-ids finalization, the WinRE
+    // re-point, harvest-drivers, and --drivers. Ship and run the native build
+    // per machine; there is no universal binary.
+    inline std::wstring System32Path(const wchar_t* exeName)
+    {
+        wchar_t systemDirectory[MAX_PATH];
+        GetSystemDirectoryW(systemDirectory, MAX_PATH);
+        return std::wstring(systemDirectory) + L"\\" + exeName;
+    }
+
+    // Runs a child process to completion and returns its exit code, or -1 if
+    // it could not be started. The child inherits this console, so its output
+    // (bcdboot, reagentc, DISM progress) appears inline.
+    inline int RunProcess(const std::wstring& commandLine)
+    {
+        STARTUPINFOW startupInfo{};
+        startupInfo.cb = sizeof(startupInfo);
+        wil::unique_process_information processInfo;
+        std::wstring mutableCommand = commandLine;   // CreateProcessW needs a writable buffer
+        if (!CreateProcessW(nullptr, mutableCommand.data(), nullptr, nullptr, FALSE, 0,
+                nullptr, nullptr, &startupInfo, &processInfo))
+        {
+            return -1;
+        }
+
+        WaitForSingleObject(processInfo.hProcess, INFINITE);
+        DWORD exitCode = 1;
+        GetExitCodeProcess(processInfo.hProcess, &exitCode);
+        return static_cast<int>(exitCode);
+    }
+
     constexpr uint64_t kMiB = 1024ull * 1024ull;
 
     inline uint64_t AlignDown(uint64_t value, uint64_t alignment) { return value - (value % alignment); }

@@ -17,6 +17,7 @@
 #include "copy.h"
 #include "disks.h"
 #include "layout.h"
+#include "migrate.h"
 #include "privileges.h"
 #include "version.h"
 #include "volumes.h"
@@ -56,6 +57,8 @@ namespace
             L"Usage:\n"
             L"  diskclone list\n"
             L"  diskclone clone --source N --target N [--expand] [--new-ids] [--force] [--dry-run]\n"
+            L"                                        [--strip-oem] [--drivers DIR]\n"
+            L"  diskclone harvest-drivers DIR\n"
             L"  diskclone help\n"
             L"  diskclone completion powershell\n"
             L"  diskclone --version\n\n",
@@ -69,7 +72,11 @@ namespace
             L"  --new-ids    stamp fresh disk/partition IDs and repair boot files with bcdboot\n"
             L"               so source and clone can stay connected side by side\n"
             L"  --force      skip the interactive confirmation\n"
-            L"  --dry-run    print the clone plan and exit without touching anything\n");
+            L"  --dry-run    print the clone plan and exit without touching anything\n"
+            L"  --strip-oem  rename the source vendor's reset payload aside on the clone, so\n"
+            L"               'Reset this PC' there yields clean Windows (requires --new-ids)\n"
+            L"  --drivers DIR  stage a harvested driver set into the clone, so the destination\n"
+            L"               machine's hardware is matched at first boot (requires --new-ids)\n");
     }
 
     // Short form, printed on argument errors.
@@ -110,6 +117,24 @@ namespace
             L"  --new-ids    The clone gets a fresh identity, comes online immediately, and\n"
             L"               its boot files are rebuilt with bcdboot. Use this when source\n"
             L"               and clone should stay connected side by side.\n\n"
+            L"Moving to a DIFFERENT machine:\n"
+            L"  Not supported, and three things do not travel with a clone: Windows\n"
+            L"  activation, the source vendor's OEM layer, and the destination machine's\n"
+            L"  drivers. --strip-oem and --drivers address the last two. Install diskclone\n"
+            L"  on both machines; only the exported driver folder moves between them.\n"
+            L"    1. On the DESTINATION machine, while it still boots its own image:\n"
+            L"         diskclone harvest-drivers D:\\NewMachineDrivers\n"
+            L"    2. On the SOURCE machine, clone to the new disk with those drivers:\n"
+            L"         diskclone clone --source 0 --target 1 --new-ids --expand \\\n"
+            L"                         --strip-oem --drivers D:\\NewMachineDrivers\n"
+            L"  Both options edit the clone's contents, so both need --new-ids (the only\n"
+            L"  mode that can mount it). Activation you must still sort out yourself.\n\n"
+            L"Recovery environment:\n"
+            L"  Windows locates WinRE by disk ID plus a byte offset, so a clone that moves\n"
+            L"  the recovery partition (--expand) or restamps the disk identity (--new-ids)\n"
+            L"  leaves that registration stale - 'Reset this PC' and Advanced Startup stop\n"
+            L"  finding it. --new-ids repairs this for you; in the default mode diskclone\n"
+            L"  prints the two reagentc commands to run once after the first boot.\n\n"
             L"Safety:\n"
             L"  - Nothing is written before you confirm; --dry-run previews any clone.\n"
             L"  - Refuses to overwrite the running OS disk, the in-use boot/system\n"
@@ -166,6 +191,7 @@ namespace
             L"        $pairs = @(\n"
             L"            @{ t = 'list';       d = 'Show physical disks and their numbers' },\n"
             L"            @{ t = 'clone';      d = 'Clone one physical disk onto another' },\n"
+            L"            @{ t = 'harvest-drivers'; d = 'Export this machine''s drivers for a later --drivers clone' },\n"
             L"            @{ t = 'help';       d = 'Full guide: quick start, identity modes, safety, exit codes' },\n"
             L"            @{ t = 'completion'; d = 'Emit this tab-completion script' },\n"
             L"            @{ t = '--version';  d = 'Print the version' }\n"
@@ -179,6 +205,11 @@ namespace
             L"                $pairs += @{ t = \"$($disk.Index)\"; d = \"$($disk.Model), $gb GB\" }\n"
             L"            }\n"
             L"        }\n"
+            L"        elseif ($prev -eq '--drivers') {\n"
+            L"            foreach ($dir in (Get-ChildItem -Directory -Path \"$wordToComplete*\" -ErrorAction SilentlyContinue)) {\n"
+            L"                $pairs += @{ t = $dir.FullName; d = 'Harvested driver directory' }\n"
+            L"            }\n"
+            L"        }\n"
             L"        else {\n"
             L"            $opts = @(\n"
             L"                @{ t = '--source';  d = 'Source physical disk number' },\n"
@@ -186,7 +217,9 @@ namespace
             L"                @{ t = '--expand';  d = 'Grow the Windows partition to fill a larger target' },\n"
             L"                @{ t = '--new-ids'; d = 'Fresh disk IDs so source and clone can stay attached together' },\n"
             L"                @{ t = '--force';   d = 'Skip the interactive confirmation' },\n"
-            L"                @{ t = '--dry-run'; d = 'Print the clone plan without touching anything' }\n"
+            L"                @{ t = '--dry-run'; d = 'Print the clone plan without touching anything' },\n"
+            L"                @{ t = '--strip-oem'; d = 'Drop the source vendor''s reset payload (needs --new-ids)' },\n"
+            L"                @{ t = '--drivers'; d = 'Stage harvested drivers into the clone (needs --new-ids)' }\n"
             L"            )\n"
             L"            $pairs = @($opts | Where-Object { $words -notcontains $_.t })\n"
             L"        }\n"
@@ -233,6 +266,26 @@ namespace
                 disk.isSystemDisk ? L"  [SYSTEM]" : L"");
         }
 
+        return 0;
+    }
+
+    // -----------------------------------------------------------------------
+    // harvest-drivers
+    // -----------------------------------------------------------------------
+
+    // Absolute path: pnputil and DISM are separate processes, and a relative
+    // path recorded in a plan or an error message is ambiguous.
+    std::wstring FullPath(const wchar_t* path)
+    {
+        wchar_t resolved[MAX_PATH * 4];
+        DWORD length = GetFullPathNameW(path, ARRAYSIZE(resolved), resolved, nullptr);
+        return (length == 0 || length >= ARRAYSIZE(resolved)) ? std::wstring(path) : std::wstring(resolved);
+    }
+
+    int CmdHarvestDrivers(const wchar_t* directory)
+    {
+        EnsureElevatedAndEnablePrivileges();
+        HarvestDrivers(FullPath(directory));
         return 0;
     }
 
@@ -533,6 +586,18 @@ int wmain(int argc, wchar_t** argv)
             return CmdCompletion(argc >= 3 ? argv[2] : L"powershell");
         }
 
+        if (verb == L"harvest-drivers")
+        {
+            if (argc < 3)
+            {
+                fwprintf(stderr, L"harvest-drivers needs a target directory\n");
+                Usage();
+                return static_cast<int>(ExitCode::Usage);
+            }
+
+            return CmdHarvestDrivers(argv[2]);
+        }
+
         if (verb == L"list") { return CmdList(); }
         if (verb == L"clone")
         {
@@ -548,10 +613,15 @@ int wmain(int argc, wchar_t** argv)
                 {
                     if (!ParseDiskNumber(argv[++i], opts.target)) { Usage(); return 1; }
                 }
+                else if (arg == L"--drivers" && i + 1 < argc)
+                {
+                    opts.driversPath = FullPath(argv[++i]);
+                }
                 else if (arg == L"--expand") { opts.expand = true; }
                 else if (arg == L"--new-ids") { opts.newIds = true; }
                 else if (arg == L"--force") { opts.force = true; }
                 else if (arg == L"--dry-run") { opts.dryRun = true; }
+                else if (arg == L"--strip-oem") { opts.stripOem = true; }
                 else
                 {
                     fwprintf(stderr, L"unknown option: %s\n", arg.c_str());
@@ -563,6 +633,19 @@ int wmain(int argc, wchar_t** argv)
             if (opts.source < 0 || opts.target < 0)
             {
                 Usage();
+                return static_cast<int>(ExitCode::Usage);
+            }
+
+            // Both cross-machine options edit the clone's contents, which
+            // means mounting it — impossible while it still carries the
+            // source's disk identity (see bootfix.h).
+            if ((opts.stripOem || !opts.driversPath.empty()) && !opts.newIds)
+            {
+                fwprintf(stderr,
+                    L"%s requires --new-ids: it edits the clone's contents, which means mounting\n"
+                    L"the clone, and a clone that keeps the source's disk identity cannot be\n"
+                    L"brought online next to the source without Windows rewriting one of them.\n",
+                    opts.stripOem ? L"--strip-oem" : L"--drivers");
                 return static_cast<int>(ExitCode::Usage);
             }
 
