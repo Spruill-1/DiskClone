@@ -105,8 +105,9 @@ namespace
             L"     The disk hosting the running OS is marked [SYSTEM].\n"
             L"  3. Preview first:  diskclone clone --source 0 --target 1 --expand --dry-run\n"
             L"     This prints the exact clone plan and touches nothing. Review it.\n"
-            L"  4. Re-run without --dry-run. You must type the target disk number to\n"
-            L"     confirm - ALL DATA ON THE TARGET IS DESTROYED.\n"
+            L"  4. Re-run without --dry-run. diskclone lists what is on the target and\n"
+            L"     asks you to type one of its volume labels back (or its disk number, if\n"
+            L"     it has no labels) - ALL DATA ON THE TARGET IS DESTROYED.\n"
             L"  5. When it finishes: shut down, swap the drives, boot from the clone.\n\n");
         wprintf(
             L"Choosing an identity mode:\n"
@@ -128,7 +129,10 @@ namespace
             L"         diskclone clone --source 0 --target 1 --new-ids --expand \\\n"
             L"                         --strip-oem --drivers D:\\NewMachineDrivers\n"
             L"  Both options edit the clone's contents, so both need --new-ids (the only\n"
-            L"  mode that can mount it). Activation you must still sort out yourself.\n\n"
+            L"  mode that can mount it). harvest-drivers stamps the export with the machine\n"
+            L"  it came from, --drivers refuses anything that is not such an export, and the\n"
+            L"  plan prints that machine so a wrong-machine harvest is visible before you\n"
+            L"  confirm. Activation you must still sort out yourself.\n\n"
             L"Recovery environment:\n"
             L"  Windows locates WinRE by disk ID plus a byte offset, so a clone that moves\n"
             L"  the recovery partition (--expand) or restamps the disk identity (--new-ids)\n"
@@ -275,11 +279,25 @@ namespace
 
     // Absolute path: pnputil and DISM are separate processes, and a relative
     // path recorded in a plan or an error message is ambiguous.
+    //
+    // A trailing separator is also dropped here. QuoteArgument already makes it
+    // harmless on a command line, but a directory argument does not need one
+    // and it reads badly in the plan output and in recovery instructions.
+    // "X:\" is left intact — trimming a drive root would turn it into the
+    // drive-relative path "X:".
     std::wstring FullPath(const wchar_t* path)
     {
         wchar_t resolved[MAX_PATH * 4];
         DWORD length = GetFullPathNameW(path, ARRAYSIZE(resolved), resolved, nullptr);
-        return (length == 0 || length >= ARRAYSIZE(resolved)) ? std::wstring(path) : std::wstring(resolved);
+        std::wstring fullPath = (length == 0 || length >= ARRAYSIZE(resolved))
+            ? std::wstring(path)
+            : std::wstring(resolved);
+        while (fullPath.size() > 3 && (fullPath.back() == L'\\' || fullPath.back() == L'/'))
+        {
+            fullPath.pop_back();
+        }
+
+        return fullPath;
     }
 
     int CmdHarvestDrivers(const wchar_t* directory)
@@ -313,10 +331,74 @@ namespace
         wprintf(L"This will DESTROY ALL DATA on disk %d (%s, %s).\n",
             plan.opts.target, plan.targetDisk.model.c_str(),
             FormatBytes(plan.targetDisk.size).c_str());
+
+        // Re-state the contents right at the prompt. Typing the target number
+        // back cannot detect a wrong disk - it only echoes what was already
+        // typed - so recognizing the data is what actually protects the user.
+        if (plan.targetContents.empty())
+        {
+            wprintf(L"Disk %d is empty (no partitions).\n", plan.opts.target);
+        }
+        else
+        {
+            wprintf(L"Disk %d currently holds:\n", plan.opts.target);
+            for (const auto& description : plan.targetContents)
+            {
+                wprintf(L"    - %s\n", description.c_str());
+            }
+
+            wprintf(L"If you do not recognize this disk, press Ctrl+C now.\n");
+        }
+
+        // NTFS labels run to 32 characters; leave room for paste accidents.
+        wchar_t line[256] = {};
+
+        // Challenge on a volume LABEL whenever the target has one. Typing the
+        // disk number back proves nothing: it is the same token the user just
+        // passed on the command line, so a wrong disk confirms itself. A label
+        // has to be read off the listing above, and that read is the step where
+        // someone notices they are about to erase the wrong drive.
+        //
+        // This is an attention check, not proof of identity — the label is on
+        // screen and can be copied. That is the same trade every "type the name
+        // to delete this" prompt makes, and it is still worth having.
+        if (!plan.targetLabels.empty())
+        {
+            wprintf(L"To continue, type the volume label of disk %d exactly as listed above: ",
+                plan.opts.target);
+            fflush(stdout);
+            if (!fgetws(line, ARRAYSIZE(line), stdin))
+            {
+                throw Error(ExitCode::UserAbort, L"no confirmation input");
+            }
+
+            std::wstring typed = line;
+            const wchar_t* padding = L" \t\r\n";
+            size_t firstReal = typed.find_first_not_of(padding);
+            typed = firstReal == std::wstring::npos
+                ? L""
+                : typed.substr(firstReal, typed.find_last_not_of(padding) - firstReal + 1);
+
+            for (const auto& label : plan.targetLabels)
+            {
+                // Ordinal case-insensitive: labels are compared the way the
+                // filesystem treats them, without locale surprises.
+                if (!typed.empty() &&
+                    CompareStringOrdinal(typed.c_str(), -1, label.c_str(), -1, TRUE) == CSTR_EQUAL)
+                {
+                    return;
+                }
+            }
+
+            throw Error(ExitCode::UserAbort,
+                L"confirmation did not match any volume label on disk " +
+                std::to_wstring(plan.opts.target) + L"; nothing was written");
+        }
+
+        wprintf(L"Disk %d has no volume label to confirm against.\n", plan.opts.target);
         wprintf(L"Type the target disk number to continue: ");
         fflush(stdout);
-        wchar_t line[32] = {};
-        if (!fgetws(line, 32, stdin))
+        if (!fgetws(line, ARRAYSIZE(line), stdin))
         {
             throw Error(ExitCode::UserAbort, L"no confirmation input");
         }
@@ -366,13 +448,101 @@ namespace
                 }
             }
 
+            bool snapshotSetFailed = false;
             if (!ntfsVolumes.empty())
             {
-                snapshots.Create(ntfsVolumes);
+                try
+                {
+                    snapshots.Create(ntfsVolumes);
+                }
+                catch (const Error& vssError)
+                {
+                    // A LIVE source must be snapshotted: its volumes cannot be
+                    // locked out from under the running OS, so there is no
+                    // fallback and VSS failing is fatal.
+                    if (plan.sourceIsLive) { throw; }
+
+                    // An idle source is a different matter. Nothing is writing
+                    // to a foreign disk sitting on a dock, so an exclusive lock
+                    // gives exactly the consistency a snapshot would have, and
+                    // aborting a job that never needed VSS is pure loss.
+                    fwprintf(stderr,
+                        L"warning: VSS could not snapshot this source (%s).\n"
+                        L"The source is not the running OS, so the copy falls back to exclusive "
+                        L"volume locks; every volume must lock or the clone is refused.\n",
+                        vssError.Message().c_str());
+                    snapshotSetFailed = true;
+                }
+            }
+
+            // Volumes with no shadow to read from: everything VSS declined
+            // individually, or everything at once if the set failed above.
+            std::vector<std::wstring> volumesNeedingLock = snapshotSetFailed
+                ? ntfsVolumes
+                : snapshots.Skipped();
+
+            // vss.h documents that volumes VSS declines fall back to the
+            // lock-or-fail live-copy path. Prove that fallback is viable HERE,
+            // while nothing has been written: it is only viable if the volume
+            // can actually be locked, and for the running OS volume it never
+            // can. Without this the failure surfaces mid-copy, after the target
+            // has already been wiped, for a condition knowable up front.
+            for (const auto& lockVolume : volumesNeedingLock)
+            {
+                std::wstring pathNoSlash = lockVolume;
+                if (!pathNoSlash.empty() && pathNoSlash.back() == L'\\') { pathNoSlash.pop_back(); }
+                try
+                {
+                    // Released immediately; the copy re-locks. A volume could
+                    // become busy in between, but a verified lock now is
+                    // strictly better than discovering the problem post-wipe.
+                    wil::unique_hfile probe = OpenSourceVolumeForCopy(pathNoSlash);
+                }
+                catch (const Error& lockError)
+                {
+                    throw Error(ExitCode::VssFailure,
+                        L"no VSS snapshot is available for " + lockVolume +
+                        L", and it cannot be locked for a consistent copy either - the clone would "
+                        L"be torn.\n" + lockError.Message() +
+                        L"\nNothing has been written to the target.");
+                }
+            }
+        }
+
+        // Raw-copied partitions with a mounted volume — the ESP on every UEFI
+        // clone, plus ReFS and unrecognized filesystems — are read straight off
+        // the physical disk. VSS cannot snapshot them (shadow copies need
+        // NTFS/ReFS, and the ESP is FAT32), and nothing else in the copy path
+        // locks them, so without this they were copied while mounted and
+        // writable: exactly the torn-image case the NTFS path refuses.
+        //
+        // These locks are HELD across the copy rather than probed and released,
+        // because unlike the NTFS fallback the copy engine never takes its own.
+        // Taking them before the target is touched also means a lock failure
+        // aborts with the target intact.
+        std::vector<wil::unique_hfile> heldSourceLocks;
+        for (const auto& planned : plan.parts)
+        {
+            if (planned.strategy != CopyStrategy::Raw || planned.srcVolumeGuidPath.empty()) { continue; }
+
+            std::wstring pathNoSlash = planned.srcVolumeGuidPath;
+            if (!pathNoSlash.empty() && pathNoSlash.back() == L'\\') { pathNoSlash.pop_back(); }
+            try
+            {
+                heldSourceLocks.push_back(OpenSourceVolumeForCopy(pathNoSlash));
+            }
+            catch (const Error& lockError)
+            {
+                throw Error(ExitCode::VssFailure,
+                    L"cannot lock the source volume at offset " + FormatBytes(planned.src.offset) +
+                    L" (" + planned.srcVolumeGuidPath + L") for a consistent raw copy.\n" +
+                    lockError.Message() +
+                    L"\nNothing has been written to the target.");
             }
         }
 
         bool targetModified = false;   // set right before the first destructive IOCTL
+        bool copyComplete = false;     // set once the data is written and flushed
         bool offlined = false;
         wil::unique_hfile target;
         std::vector<wil::unique_hfile> lockedVolumes;   // fallback path keeps these alive
@@ -487,7 +657,9 @@ namespace
             }
 
             progress.End();
-            snapshots.Complete();   // best-effort; never throws
+            copyComplete = true;    // everything after this point is epilogue
+            heldSourceLocks.clear();   // source volumes return to normal use
+            snapshots.Complete();      // best-effort; never throws
 
             // --- Finalize -----------------------------------------------------
             // Locks must be gone before finalization mounts/writes the clone.
@@ -495,7 +667,7 @@ namespace
 
             if (opts.newIds)
             {
-                FinalizeNewIds(plan, target.get());
+                FinalizeNewIds(plan, target.get(), offlined);
             }
             else
             {
@@ -526,9 +698,28 @@ namespace
             std::wstring stateNote;
             if (targetModified)
             {
-                stateNote = L"\nTarget disk " + std::to_wstring(plan.targetDisk.number) +
-                    L": previous contents are DESTROYED and the clone is incomplete; "
-                    L"re-run diskclone or reinitialize it in Disk Management.";
+                // A failure AFTER the copy is not an incomplete clone: the data
+                // was written and flushed, and only the epilogue failed.
+                // Telling the user to re-clone or reinitialize here would throw
+                // away a finished clone that needs one command (the commands are
+                // in the message above, and the temp drive letters they
+                // reference are deliberately left mounted).
+                //
+                // Keyed on copyComplete rather than on FinalizeFailure so that a
+                // Ctrl+C during finalization is described just as truthfully.
+                if (copyComplete)
+                {
+                    stateNote = L"\nTarget disk " + std::to_wstring(plan.targetDisk.number) +
+                        L": the DATA COPY IS COMPLETE - only the finalization step above failed. "
+                        L"Do NOT reinitialize the disk or re-run the clone; run the commands above instead.";
+                }
+                else
+                {
+                    stateNote = L"\nTarget disk " + std::to_wstring(plan.targetDisk.number) +
+                        L": previous contents are DESTROYED and the clone is incomplete; "
+                        L"re-run diskclone or reinitialize it in Disk Management.";
+                }
+
                 if (offlined)
                 {
                     stateNote += L"\nThe target remains OFFLINE (persistent attribute); "

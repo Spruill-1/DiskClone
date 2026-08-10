@@ -176,17 +176,58 @@ namespace DiskClone
         return std::wstring(systemDirectory) + L"\\" + exeName;
     }
 
+    // Quotes one argument for a CreateProcessW command line.
+    //
+    // Backslashes are only special immediately before a quote, where each must
+    // be doubled. Naive concatenation of a path into "..." therefore breaks on
+    // an ordinary trailing separator: /Driver:"D:\Drivers\" re-parses as the
+    // single argument  /Driver:D:\Drivers" /Recurse  — the \" escapes the
+    // closing quote and swallows the next flag. GetFullPathNameW preserves a
+    // trailing separator, so user input reaches here unmodified.
+    inline std::wstring QuoteArgument(const std::wstring& value)
+    {
+        std::wstring quoted = L"\"";
+        size_t pendingBackslashes = 0;
+        for (wchar_t character : value)
+        {
+            if (character == L'\\') { ++pendingBackslashes; continue; }
+            if (character == L'"')
+            {
+                quoted.append(pendingBackslashes * 2 + 1, L'\\');   // 2n+1 before an escaped quote
+                quoted.push_back(L'"');
+                pendingBackslashes = 0;
+                continue;
+            }
+
+            quoted.append(pendingBackslashes, L'\\');
+            pendingBackslashes = 0;
+            quoted.push_back(character);
+        }
+
+        quoted.append(pendingBackslashes * 2, L'\\');   // doubled before the closing quote
+        quoted.push_back(L'"');
+        return quoted;
+    }
+
     // Runs a child process to completion and returns its exit code, or -1 if
     // it could not be started. The child inherits this console, so its output
     // (bcdboot, reagentc, DISM progress) appears inline.
+    //
+    // CREATE_NEW_PROCESS_GROUP matters here. Console control events go to every
+    // process attached to the console, so without it a Ctrl+C aimed at
+    // diskclone also kills bcdboot mid-write of the clone's ESP, or DISM
+    // part-way through servicing the offline image — while diskclone itself
+    // stays blocked in WaitForSingleObject and then reports the child's abort
+    // code as a tool failure. A new group leaves the child to finish the step
+    // it is in; the cancellation is observed between steps instead.
     inline int RunProcess(const std::wstring& commandLine)
     {
         STARTUPINFOW startupInfo{};
         startupInfo.cb = sizeof(startupInfo);
         wil::unique_process_information processInfo;
         std::wstring mutableCommand = commandLine;   // CreateProcessW needs a writable buffer
-        if (!CreateProcessW(nullptr, mutableCommand.data(), nullptr, nullptr, FALSE, 0,
-                nullptr, nullptr, &startupInfo, &processInfo))
+        if (!CreateProcessW(nullptr, mutableCommand.data(), nullptr, nullptr, FALSE,
+                CREATE_NEW_PROCESS_GROUP, nullptr, nullptr, &startupInfo, &processInfo))
         {
             return -1;
         }

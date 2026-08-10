@@ -33,6 +33,23 @@ namespace DiskClone
     // time so a wrong --drivers path is refused before anything is written.
     size_t CountDriverInfs(const std::wstring& directory);
 
+    // Provenance recorded by harvest-drivers, so a driver set can be traced to
+    // the machine it came from. Without it, an export taken on the wrong
+    // machine — the cloning workstation instead of the destination — is
+    // indistinguishable from a correct one, and the mistake only shows up as
+    // missing hardware after the clone boots.
+    struct DriverExport
+    {
+        std::wstring machine;   // computer name at harvest time
+        std::wstring model;     // SMBIOS manufacturer + product
+        size_t infCount{ 0 };   // packages counted at harvest time
+    };
+
+    // Reads the marker harvest-drivers leaves behind. False if the directory is
+    // not a diskclone export at all — which is also what stops --drivers from
+    // accepting an arbitrary directory that merely happens to contain a .inf.
+    bool ReadDriverExportMarker(const std::wstring& directory, DriverExport& exportInfo);
+
     // Renames the source vendor's push-button-reset provisioning aside on the
     // mounted clone, so a later "Reset this PC" yields clean Windows instead of
     // the source vendor's factory state. Reversible: the folders are renamed,

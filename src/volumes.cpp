@@ -71,6 +71,17 @@ namespace DiskClone
             VolumeInfo volume;
             volume.guidPath = volumeName;
 
+            // Filesystem label. Best-effort: fails for volumes with no media or
+            // an unreadable filesystem, which is not an error here - the label
+            // exists only so destructive prompts can name a disk the way its
+            // owner thinks of it.
+            wchar_t label[MAX_PATH]{};
+            if (GetVolumeInformationW(volumeName, label, ARRAYSIZE(label),
+                    nullptr, nullptr, nullptr, nullptr, 0))
+            {
+                volume.label = label;
+            }
+
             // Mount points / drive letters
             DWORD neededChars = 0;
             std::vector<wchar_t> pathsBuffer(MAX_PATH);
@@ -170,7 +181,25 @@ namespace DiskClone
         // never a substring of a folder-mount path (which would test the HOST
         // volume) — plus the volume GUID path directly, which also covers
         // pagefiles on letterless volumes.
-        auto hasPagefile = [](const VolumeInfo& volume)
+        //
+        // The presence of the FILE is not the question; whether this machine is
+        // USING it is. A disk that previously ran Windows keeps a stale
+        // pagefile.sys forever, and treating that as "in use" would refuse the
+        // single most common clone target: an old system disk being reused. The
+        // live pagefile is held open by the memory manager, so an exclusive open
+        // fails with a sharing violation while a stale one opens cleanly.
+        auto isInUse = [](const std::wstring& path)
+        {
+            wil::unique_hfile file{ CreateFileW(path.c_str(), GENERIC_READ, 0, nullptr,
+                OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr) };
+            if (file) { return false; }
+            const DWORD lastError = GetLastError();
+            // Anything other than a clean open is treated as in use: better to
+            // refuse a clone than to overwrite this machine's paging file.
+            return lastError != ERROR_FILE_NOT_FOUND && lastError != ERROR_PATH_NOT_FOUND;
+        };
+
+        auto hasPagefile = [&isInUse](const VolumeInfo& volume)
         {
             std::vector<std::wstring> probeRoots = volume.mountPaths;
             probeRoots.push_back(volume.guidPath);
@@ -178,8 +207,11 @@ namespace DiskClone
             {
                 for (const wchar_t* pagefileName : { L"pagefile.sys", L"swapfile.sys" })
                 {
-                    DWORD attributes = GetFileAttributesW((probeRoot + pagefileName).c_str());
-                    if (attributes != INVALID_FILE_ATTRIBUTES) { return true; }
+                    std::wstring path = probeRoot + pagefileName;
+                    if (GetFileAttributesW(path.c_str()) != INVALID_FILE_ATTRIBUTES && isInUse(path))
+                    {
+                        return true;
+                    }
                 }
             }
 

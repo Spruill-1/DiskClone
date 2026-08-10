@@ -87,6 +87,120 @@ namespace DiskClone
         }
     }
 
+    namespace
+    {
+        constexpr const wchar_t* kMarkerName = L"\\diskclone-harvest.txt";
+        constexpr const char* kMarkerMagic = "diskclone-driver-export 1";
+
+        std::wstring RegistryString(const wchar_t* subKey, const wchar_t* valueName)
+        {
+            wil::unique_hkey key;
+            if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, subKey, 0, KEY_QUERY_VALUE, &key) != ERROR_SUCCESS)
+            {
+                return L"";
+            }
+
+            wchar_t buffer[256]{};
+            DWORD size = sizeof(buffer) - sizeof(wchar_t);
+            DWORD type = 0;
+            if (RegQueryValueExW(key.get(), valueName, nullptr, &type,
+                    reinterpret_cast<LPBYTE>(buffer), &size) != ERROR_SUCCESS || type != REG_SZ)
+            {
+                return L"";
+            }
+
+            return buffer;
+        }
+
+        // Manufacturer/model straight from the SMBIOS values the firmware
+        // publishes — inbox, and no WMI dependency.
+        std::wstring ThisMachineModel()
+        {
+            const wchar_t* biosKey = L"HARDWARE\\DESCRIPTION\\System\\BIOS";
+            std::wstring manufacturer = RegistryString(biosKey, L"SystemManufacturer");
+            std::wstring product = RegistryString(biosKey, L"SystemProductName");
+            if (manufacturer.empty()) { return product; }
+            if (product.empty()) { return manufacturer; }
+            return manufacturer + L" " + product;
+        }
+
+        std::wstring ThisMachineName()
+        {
+            wchar_t name[MAX_COMPUTERNAME_LENGTH + 1]{};
+            DWORD length = ARRAYSIZE(name);
+            return GetComputerNameW(name, &length) ? std::wstring(name) : std::wstring(L"(unknown)");
+        }
+
+        std::string NarrowUtf8(const std::wstring& text)
+        {
+            if (text.empty()) { return {}; }
+            int bytes = WideCharToMultiByte(CP_UTF8, 0, text.c_str(), -1, nullptr, 0, nullptr, nullptr);
+            if (bytes <= 1) { return {}; }
+            std::string narrow(static_cast<size_t>(bytes) - 1, '\0');
+            WideCharToMultiByte(CP_UTF8, 0, text.c_str(), -1, narrow.data(), bytes, nullptr, nullptr);
+            return narrow;
+        }
+
+        void WriteDriverExportMarker(const std::wstring& directory, size_t infCount)
+        {
+            std::string content = std::string(kMarkerMagic) + "\n" +
+                "machine=" + NarrowUtf8(ThisMachineName()) + "\n" +
+                "model=" + NarrowUtf8(ThisMachineModel()) + "\n" +
+                "inf-count=" + std::to_string(infCount) + "\n";
+
+            wil::unique_hfile marker{ CreateFileW((directory + kMarkerName).c_str(), GENERIC_WRITE,
+                0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr) };
+            if (!marker)
+            {
+                const DWORD lastError = GetLastError();
+                ThrowWin32Error(ExitCode::CopyFailure,
+                    L"cannot write the driver export marker in " + directory, lastError);
+            }
+
+            DWORD written = 0;
+            if (!WriteFile(marker.get(), content.data(), static_cast<DWORD>(content.size()), &written, nullptr) ||
+                written != content.size())
+            {
+                const DWORD lastError = GetLastError();
+                ThrowWin32Error(ExitCode::CopyFailure, L"cannot write the driver export marker", lastError);
+            }
+        }
+    }
+
+    bool ReadDriverExportMarker(const std::wstring& directory, DriverExport& exportInfo)
+    {
+        wil::unique_hfile marker{ CreateFileW((directory + kMarkerName).c_str(), GENERIC_READ,
+            FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr) };
+        if (!marker) { return false; }
+
+        char raw[4096]{};
+        DWORD read = 0;
+        if (!ReadFile(marker.get(), raw, sizeof(raw) - 1, &read, nullptr) || read == 0) { return false; }
+
+        std::string content(raw, read);
+        if (content.rfind(kMarkerMagic, 0) != 0) { return false; }
+
+        auto valueOf = [&content](const std::string& key) -> std::wstring
+        {
+            size_t at = content.find("\n" + key + "=");
+            if (at == std::string::npos) { return L""; }
+            size_t start = at + key.size() + 2;
+            size_t end = content.find('\n', start);
+            std::string value = content.substr(start, end == std::string::npos ? end : end - start);
+            int chars = MultiByteToWideChar(CP_UTF8, 0, value.c_str(), -1, nullptr, 0);
+            if (chars <= 1) { return L""; }
+            std::wstring wide(static_cast<size_t>(chars) - 1, L'\0');
+            MultiByteToWideChar(CP_UTF8, 0, value.c_str(), -1, wide.data(), chars);
+            return wide;
+        };
+
+        exportInfo.machine = valueOf("machine");
+        exportInfo.model = valueOf("model");
+        std::wstring count = valueOf("inf-count");
+        exportInfo.infCount = count.empty() ? 0 : static_cast<size_t>(_wtoi64(count.c_str()));
+        return true;
+    }
+
     size_t CountDriverInfs(const std::wstring& directory)
     {
         if (!DirectoryExists(directory)) { return 0; }
@@ -107,7 +221,7 @@ namespace DiskClone
         // and Windows Update drivers for THIS machine, which is exactly the
         // set a clone from another machine is missing.
         std::wstring command = System32Path(L"pnputil.exe") +
-            L" /export-driver * \"" + targetDirectory + L"\"";
+            L" /export-driver * " + QuoteArgument(targetDirectory);
         wprintf(L"Running: %s\n\n", command.c_str());
         int exitCode = RunProcess(command);
         if (exitCode != 0)
@@ -132,7 +246,12 @@ namespace DiskClone
             return;
         }
 
+        // Stamp provenance so the clone-time plan can show WHICH machine this
+        // came from. Harvesting on the wrong machine is otherwise invisible.
+        WriteDriverExportMarker(targetDirectory, infCount);
+
         wprintf(L"\nExported %zu driver package(s) to %s\n", infCount, targetDirectory.c_str());
+        wprintf(L"Harvested from: %s (%s)\n", ThisMachineModel().c_str(), ThisMachineName().c_str());
         wprintf(L"Use it when cloning into this machine:\n");
         wprintf(L"  diskclone clone --source N --target N --new-ids --drivers \"%s\"\n",
             targetDirectory.c_str());
@@ -184,7 +303,7 @@ namespace DiskClone
         // contains \Windows), not the Windows directory itself.
         std::wstring command = System32Path(L"dism.exe") +
             L" /Image:" + std::wstring(1, windowsLetter) + L":\\" +
-            L" /Add-Driver /Driver:\"" + driversDirectory + L"\" /Recurse";
+            L" /Add-Driver /Driver:" + QuoteArgument(driversDirectory) + L" /Recurse";
         wprintf(L"Running: %s\n", command.c_str());
         int exitCode = RunProcess(command);
         if (exitCode != 0)

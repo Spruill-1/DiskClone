@@ -29,7 +29,12 @@ namespace DiskClone
     // Throws ExitCode::FinalizeFailure with manual recovery commands on error;
     // on those failures the temp drive letters are intentionally left mounted
     // so the printed commands work as-is.
-    void FinalizeNewIds(const ClonePlan& plan, HANDLE targetDisk);
+    //
+    // targetOffline is the caller's view of the target's offline state and is
+    // updated in place: this function brings the disk ONLINE as its first step,
+    // and every later failure throws. Without the write-back the caller's error
+    // handler would report a stale "the target remains OFFLINE".
+    void FinalizeNewIds(const ClonePlan& plan, HANDLE targetDisk, bool& targetOffline);
 
     // targetOffline reports the ACTUAL end state — if the device rejected the
     // offline attribute the instructions must say so, not claim it was offlined.

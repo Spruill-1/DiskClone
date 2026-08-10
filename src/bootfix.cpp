@@ -143,14 +143,35 @@ namespace DiskClone
                     L"  Delete the values under MountedDevices in the clone's SYSTEM hive manually.");
             }
 
+            // A PARTIALLY cleared map is worse than an untouched one: the stale
+            // entries that survive still point at the source disk's identity,
+            // which is the exact condition this function exists to prevent. So
+            // every failure is reported rather than silently ending the loop —
+            // and ERROR_NO_MORE_ITEMS ("done") is distinguished from a genuine
+            // enumeration error, which the old single `break` conflated.
+            const std::wstring recovery =
+                L"  Boot WinRE, load the clone's SYSTEM hive in regedit and delete the\n"
+                L"  values under MountedDevices, then reboot.";
             for (;;)
             {
                 wchar_t valueName[512];
                 DWORD valueNameLength = ARRAYSIZE(valueName);
                 status = RegEnumValueW(mountedDevicesKey.get(), 0, valueName, &valueNameLength,
                     nullptr, nullptr, nullptr, nullptr);
-                if (status != ERROR_SUCCESS) { break; }
-                if (RegDeleteValueW(mountedDevicesKey.get(), valueName) != ERROR_SUCCESS) { break; }
+                if (status == ERROR_NO_MORE_ITEMS) { break; }
+                if (status != ERROR_SUCCESS)
+                {
+                    FinalizeFail(L"cannot enumerate the clone's MountedDevices values (error " +
+                        std::to_wstring(status) + L")", recovery);
+                }
+
+                LSTATUS deleteStatus = RegDeleteValueW(mountedDevicesKey.get(), valueName);
+                if (deleteStatus != ERROR_SUCCESS)
+                {
+                    FinalizeFail(L"cannot delete the clone's MountedDevices value '" +
+                        std::wstring(valueName) + L"' (error " + std::to_wstring(deleteStatus) +
+                        L"); the map is now partially reset", recovery);
+                }
             }
         }
 
@@ -233,7 +254,7 @@ namespace DiskClone
         }
     }
 
-    void FinalizeNewIds(const ClonePlan& plan, HANDLE targetDisk)
+    void FinalizeNewIds(const ClonePlan& plan, HANDLE targetDisk, bool& targetOffline)
     {
         const bool isGpt = plan.sourceDisk.style == PARTITION_STYLE_GPT;
 
@@ -255,18 +276,26 @@ namespace DiskClone
                 L"  2. bcdboot <clone>:\\Windows /s <esp>: /f " + std::wstring(isGpt ? L"UEFI" : L"BIOS"));
         }
 
+        // A data disk has no boot infrastructure to repair. Previously this
+        // path hard-failed on the missing ESP AFTER a fully successful copy;
+        // the right answer is to skip the boot steps, not to fail.
+        const bool repairBoot = plan.sourceIsBootable;
+
         // BIOS boot files may live on the Windows partition itself when no
         // partition is marked active; GPT strictly requires the ESP.
-        if (isGpt && !bootPartition)
+        if (repairBoot && isGpt && !bootPartition)
         {
             FinalizeFail(L"the clone has no EFI System Partition; cannot repair boot files",
                 L"  bcdboot <clone>:\\Windows /s <esp>: /f UEFI");
         }
 
-        // 1. Bring the target online.
+        // 1. Bring the target online. Report it back immediately: every step
+        //    below can throw, and the caller's error handler must not claim the
+        //    disk is still offline.
         try
         {
             SetDiskOffline(targetDisk, false);
+            targetOffline = false;
         }
         catch (const Error& e)
         {
@@ -302,6 +331,7 @@ namespace DiskClone
         // cannot be mounted, fail instead of falling through.
         std::wstring bootSwitch;
         const PlannedPartition* bootFilesTarget = bootPartition ? bootPartition : windowsPartition;   // BIOS: boot files can live on the Windows partition
+        if (repairBoot)
         {
             std::wstring bootVolume = WaitForVolume(plan.targetDisk.number, bootFilesTarget->targetOffset, 15000);
             if (bootFilesTarget == windowsPartition)
@@ -332,21 +362,33 @@ namespace DiskClone
         // so the printed recovery commands (which reference them) remain valid.
         try
         {
-            // 4. bcdboot — bootSwitch is guaranteed non-empty by construction above.
-            std::wstring command = System32Path(L"bcdboot.exe") + L" " +
-                std::wstring(1, windowsLetter) + L":\\Windows" +
-                bootSwitch + L" /f " + (isGpt ? L"UEFI" : L"BIOS");
-            fwprintf(stderr, L"Running: %s\n", command.c_str());
-            int exitCode = RunProcess(command);
-            if (exitCode != 0)
+            // 4/5. Boot repair — only meaningful for a disk that boots. A data
+            //      disk skips straight to the content steps.
+            if (repairBoot)
             {
-                FinalizeFail(L"bcdboot failed with exit code " + std::to_wstring(exitCode),
-                    L"  " + command);
-            }
+                // bootSwitch is guaranteed non-empty by construction above.
+                std::wstring command = System32Path(L"bcdboot.exe") + L" " +
+                    std::wstring(1, windowsLetter) + L":\\Windows" +
+                    bootSwitch + L" /f " + (isGpt ? L"UEFI" : L"BIOS");
+                fwprintf(stderr, L"Running: %s\n", command.c_str());
+                int exitCode = RunProcess(command);
+                if (exitCode != 0)
+                {
+                    FinalizeFail(L"bcdboot failed with exit code " + std::to_wstring(exitCode),
+                        L"  " + command);
+                }
 
-            // 5. Re-point WinRE: the copied ReAgent.xml pins it by disk ID and
-            //    byte offset, both of which this mode changes.
-            RepointCloneWinre(plan, windowsLetter, recoveryMount);
+                CheckCancelled();
+
+                // Re-point WinRE: the copied ReAgent.xml pins it by disk ID and
+                // byte offset, both of which this mode changes.
+                RepointCloneWinre(plan, windowsLetter, recoveryMount);
+                CheckCancelled();
+            }
+            else
+            {
+                fwprintf(stderr, L"Source has no boot partition; skipping boot repair (data disk).\n");
+            }
 
             // 6. Cross-machine adjustments, before the hive work below: both
             //    of these service the clone's Windows volume, and DISM loads
@@ -361,9 +403,16 @@ namespace DiskClone
                 InjectDrivers(windowsLetter, plan.opts.driversPath);
             }
 
+            CheckCancelled();
+
             // 7. Reset the clone's MountedDevices so its fresh partition IDs
-            //    get re-mapped at first boot (drive-letter preservation).
-            ResetCloneMountedDevices(windowsLetter);
+            //    get re-mapped at first boot (drive-letter preservation). Only
+            //    the boot volume's own hive governs letters at boot, so this is
+            //    a system-disk concern.
+            if (repairBoot)
+            {
+                ResetCloneMountedDevices(windowsLetter);
+            }
 
             // 8. Extend the NTFS filesystem if --expand grew the Windows partition.
             if (plan.opts.expand && windowsPartition->targetLength > windowsPartition->src.length)
@@ -378,8 +427,16 @@ namespace DiskClone
                         L"  diskpart:  select volume " + std::wstring(1, windowsLetter) + L"  /  extend filesystem");
                 }
 
+                // One sector SHORT of the partition, not the whole partition:
+                // NTFS cannot occupy its last sector, because that is where the
+                // backup boot sector lives (the BPB's NumberSectors excludes
+                // it — copy.cpp depends on exactly this relationship to
+                // reconstruct it). Asking for the full count requests one more
+                // sector than NTFS can accept.
+                uint64_t partitionSectors =
+                    windowsPartition->targetLength / plan.sourceDisk.logicalSectorSize;
                 LONGLONG newSectorCount = static_cast<LONGLONG>(
-                    windowsPartition->targetLength / plan.sourceDisk.logicalSectorSize);
+                    partitionSectors > 0 ? partitionSectors - 1 : 0);
                 DWORD bytesReturned = 0;
                 if (!DeviceIoControl(volume.get(), FSCTL_EXTEND_VOLUME, &newSectorCount, sizeof(newSectorCount),
                         nullptr, 0, &bytesReturned, nullptr))
@@ -411,6 +468,12 @@ namespace DiskClone
         if (targetOffline)
         {
             wprintf(L"It was left OFFLINE to avoid an identity collision while both disks are connected.\n");
+            wprintf(L"\n");
+            wprintf(L"*** DO NOT bring this disk online in Disk Management. ***\n");
+            wprintf(L"An offline disk looks broken, and 'Online' is the obvious thing to click - but\n");
+            wprintf(L"Windows resolves the duplicate identity by REWRITING one disk's ID, which is\n");
+            wprintf(L"exactly what makes the clone stop booting. Leave it offline until the drives\n");
+            wprintf(L"have been swapped; the firmware brings its own boot disk online by itself.\n");
         }
         else
         {
@@ -421,7 +484,17 @@ namespace DiskClone
 
         wprintf(L"\nTo use the clone:\n");
         wprintf(L"  1. Shut down and physically swap the drives (remove or replace the source).\n");
-        wprintf(L"  2. Boot - firmware forces its boot disk online automatically.\n");
+        if (plan.sourceIsBootable)
+        {
+            wprintf(L"  2. Boot - firmware forces its boot disk online automatically.\n");
+        }
+        else
+        {
+            // A data disk is not a boot disk: nothing brings it online for you,
+            // and its volume will not be C:.
+            wprintf(L"  2. Start up. This is a DATA disk, so nothing brings it online for you -\n");
+            wprintf(L"     open Disk Management and set it Online once the source is disconnected.\n");
+        }
 
         // This mode cannot fix the recovery registration itself: doing so
         // would mean bringing the clone online while it still carries the
@@ -430,11 +503,23 @@ namespace DiskClone
         const bool recoveryNeedsFix = RecoveryRegistrationInvalidated(plan);
         if (plan.opts.expand || recoveryNeedsFix)
         {
-            wprintf(L"  3. After the first boot from the clone, run these once (elevated):\n");
+            wprintf(L"  3. Then run these once (elevated):\n");
             if (plan.opts.expand)
             {
                 wprintf(L"       diskpart\n");
-                wprintf(L"       select volume C\n");
+                if (plan.sourceIsBootable)
+                {
+                    wprintf(L"       select volume C\n");
+                }
+                else
+                {
+                    // Never "select volume C" here — on a data-disk clone that
+                    // is the RUNNING system volume, which has nothing to do
+                    // with the clone. The clone's letter is not knowable now.
+                    wprintf(L"       list volume            (find the clone's volume)\n");
+                    wprintf(L"       select volume <n>\n");
+                }
+
                 wprintf(L"       extend filesystem\n");
                 wprintf(L"       exit\n");
                 wprintf(L"     The partition was already grown; this grows the filesystem into it.\n");
@@ -447,6 +532,16 @@ namespace DiskClone
                 wprintf(L"     The recovery partition moved. The clone's WinRE registration pins it\n");
                 wprintf(L"     by disk ID and byte offset, so until you re-register it, 'Reset this\n");
                 wprintf(L"     PC' and Advanced Startup will not find the recovery environment.\n");
+                // /disable has to resolve the CURRENT registration in order to
+                // unwind it, and that is the very thing that is stale — so the
+                // first command can fail for the same reason the fix is needed.
+                wprintf(L"     If 'reagentc /disable' reports it cannot find the recovery environment,\n");
+                wprintf(L"     the registration is too stale for it to unwind. Point reagentc straight\n");
+                wprintf(L"     at the image instead - give the recovery partition a letter in diskpart\n");
+                wprintf(L"     (select disk / select partition / assign letter=R), then:\n");
+                wprintf(L"       reagentc /setreimage /path R:\\Recovery\\WindowsRE\n");
+                wprintf(L"       reagentc /enable\n");
+                wprintf(L"     (--new-ids performs this repair for you and needs none of the above.)\n");
             }
         }
     }

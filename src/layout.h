@@ -55,11 +55,28 @@ namespace DiskClone
         uint64_t requiredTargetBytes{ 0 };
         uint64_t totalCopyBytes{ 0 };          // upper bound (bitmap parts count full length)
         size_t driverInfCount{ 0 };            // .inf files found under opts.driversPath
+        std::wstring driverSourceMachine;      // provenance recorded by harvest-drivers
+
+        // What the target currently holds, rendered for humans (size, drive
+        // letters, volume label). Shown in the plan AND at the confirmation
+        // prompt: a disk number is easy to mistype, and the prompt cannot catch
+        // that on its own because it only echoes back what the user typed.
+        std::vector<std::wstring> targetContents;
+
+        // Volume labels present on the target, used as the confirmation
+        // challenge. Empty for an unlabelled or blank disk, in which case the
+        // prompt falls back to the disk number.
+        std::vector<std::wstring> targetLabels;
 
         // Identity to stamp on the target.
         GUID targetGptDiskId{};
         uint32_t targetMbrSignature{ 0 };
         bool sourceIsLive{ false };            // source hosts the running OS
+
+        // Source carries boot infrastructure (GPT: an ESP; MBR: an active
+        // partition). False for a plain data disk, where boot-repair steps and
+        // swap-and-boot instructions are meaningless and actively misleading.
+        bool sourceIsBootable{ false };
     };
 
     // Runs the read-only safety gauntlet and builds the plan. Throws

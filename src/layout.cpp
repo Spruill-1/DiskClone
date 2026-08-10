@@ -58,22 +58,56 @@ namespace DiskClone
                 }
             }
 
-            // Largest NTFS basic-data partition.
-            size_t bestIndex = SIZE_MAX;
+            // The source is not this machine's OS disk — a foreign disk on a
+            // technician's workstation, or a second Windows disk. Probe for an
+            // actual Windows installation rather than guessing by size: the
+            // partition's volume is mounted, so this is just a file test, and
+            // the answer drives both --expand sizing and the bcdboot target.
+            size_t probedIndex = SIZE_MAX;
+            size_t probeMatches = 0;
+            for (size_t i = 0; i < parts.size(); ++i)
+            {
+                for (const auto& volume : volumes)
+                {
+                    if (volume.diskNumber != sourceDisk.number || volume.offset != parts[i].src.offset)
+                    {
+                        continue;
+                    }
+
+                    if (GetFileAttributesW((volume.guidPath + L"Windows\\System32\\config\\SYSTEM").c_str())
+                        != INVALID_FILE_ATTRIBUTES)
+                    {
+                        probedIndex = i;
+                        ++probeMatches;
+                    }
+                }
+            }
+
+            if (probeMatches == 1) { return probedIndex; }
+            if (probeMatches > 1) { return SIZE_MAX; }   // several Windows installs: refuse, do not guess
+
+            // Nothing probeable (unmounted volumes, for instance). Fall back to
+            // the NTFS basic-data partition only when there is exactly ONE
+            // candidate, so the answer is forced rather than chosen. With two or
+            // more, "largest" would silently prefer a big data partition over
+            // the real OS partition, so leave it unidentified — --expand and
+            // --new-ids refuse on SIZE_MAX, which is the honest outcome.
+            size_t onlyCandidate = SIZE_MAX;
+            size_t candidateCount = 0;
             for (size_t i = 0; i < parts.size(); ++i)
             {
                 const auto& partition = parts[i];
                 bool basicData = sourceDisk.style == PARTITION_STYLE_GPT
                     ? IsEqualGUID(partition.src.gptType, kBasicDataType)
                     : (partition.src.mbrType == 0x07);
-                if (partition.fs == FsKind::Ntfs && basicData &&
-                    (bestIndex == SIZE_MAX || partition.src.length > parts[bestIndex].src.length))
+                if (partition.fs == FsKind::Ntfs && basicData)
                 {
-                    bestIndex = i;
+                    onlyCandidate = i;
+                    ++candidateCount;
                 }
             }
 
-            return bestIndex;
+            return candidateCount == 1 ? onlyCandidate : SIZE_MAX;
         }
 
         std::wstring PartitionKindName(const ClonePlan& plan, const PlannedPartition& partition)
@@ -151,8 +185,19 @@ namespace DiskClone
         // Validate the harvested driver set before any destructive work, so a
         // mistyped --drivers path costs nothing.
         size_t driverInfCount = 0;
+        DriverExport driverExport;
         if (!opts.driversPath.empty())
         {
+            // Require the harvest marker, not merely "a directory containing a
+            // .inf" — that weaker test passes for almost any Windows volume, so
+            // --drivers D:\ would send DISM recursing over the whole disk.
+            if (!ReadDriverExportMarker(opts.driversPath, driverExport))
+            {
+                Refuse(L"--drivers: " + opts.driversPath +
+                    L" is not a diskclone driver export (no diskclone-harvest.txt). "
+                    L"Create one ON THE DESTINATION MACHINE with: diskclone harvest-drivers <dir>");
+            }
+
             driverInfCount = CountDriverInfs(opts.driversPath);
             if (driverInfCount == 0)
             {
@@ -167,6 +212,34 @@ namespace DiskClone
         plan.targetDisk = *targetDisk;
         plan.sourceIsLive = sourceDisk->isSystemDisk;
         plan.driverInfCount = driverInfCount;
+        if (!opts.driversPath.empty())
+        {
+            plan.driverSourceMachine = driverExport.model.empty()
+                ? driverExport.machine
+                : driverExport.model + L" (" + driverExport.machine + L")";
+            if (plan.driverSourceMachine.empty()) { plan.driverSourceMachine = L"(not recorded)"; }
+        }
+
+        // Describe the target in terms its owner recognizes. The safety gauntlet
+        // above only rejects disks this machine is USING; an external backup
+        // drive holding the only copy of something passes every check, so the
+        // last defense is showing the user what is on it before they confirm.
+        for (const auto& partition : targetDisk->partitions)
+        {
+            std::wstring description = FormatBytes(partition.length);
+            for (const auto& volume : volumes)
+            {
+                if (volume.diskNumber != targetDisk->number || volume.offset != partition.offset) { continue; }
+                if (!volume.letters.empty()) { description += L"  " + volume.letters; }
+                if (!volume.label.empty())
+                {
+                    description += L"  \"" + volume.label + L"\"";
+                    plan.targetLabels.push_back(volume.label);
+                }
+            }
+
+            plan.targetContents.push_back(description);
+        }
 
         // Sniff filesystems through a read handle on the source disk. BitLocker
         // (on OR suspended) is refused here: volsnap sits above fvevol, so a
@@ -201,6 +274,17 @@ namespace DiskClone
             }
 
             plan.parts.push_back(std::move(planned));
+        }
+
+        // Does this disk boot anything? An ESP (GPT) or an active partition
+        // (MBR) is what makes the difference between cloning a system disk and
+        // cloning a data disk, and the two need different epilogues.
+        for (const auto& planned : plan.parts)
+        {
+            plan.sourceIsBootable = plan.sourceIsBootable ||
+                (sourceDisk->style == PARTITION_STYLE_GPT
+                    ? IsEqualGUID(planned.src.gptType, kEspType) != FALSE
+                    : planned.src.mbrActive);
         }
 
         // Required size without expansion: end of last partition + GPT reserve.
@@ -425,6 +509,19 @@ namespace DiskClone
             plan.sourceIsLive ? L" (RUNNING SYSTEM - VSS snapshot will be used)" : L"");
         wprintf(L"  Target: %s, %s  ** ALL DATA WILL BE DESTROYED **\n",
             plan.targetDisk.model.c_str(), FormatBytes(plan.targetDisk.size).c_str());
+        if (plan.targetContents.empty())
+        {
+            wprintf(L"          currently empty (no partitions)\n");
+        }
+        else
+        {
+            wprintf(L"          currently holds %zu partition(s), ALL of which will be lost:\n",
+                plan.targetContents.size());
+            for (const auto& description : plan.targetContents)
+            {
+                wprintf(L"            - %s\n", description.c_str());
+            }
+        }
         wprintf(L"  Identity: %s\n",
             plan.opts.newIds ? L"new disk/partition IDs + bcdboot repair"
                              : L"preserved (swap disks before first boot from clone)");
@@ -439,6 +536,8 @@ namespace DiskClone
         {
             wprintf(L"  Drivers: staging %zu driver package(s) from %s\n",
                 plan.driverInfCount, plan.opts.driversPath.c_str());
+            wprintf(L"           harvested from: %s\n", plan.driverSourceMachine.c_str());
+            wprintf(L"           ^ this must be the machine the CLONE will run in, not this one.\n");
         }
 
         wprintf(L"\n");
@@ -458,6 +557,33 @@ namespace DiskClone
         }
 
         wprintf(L"\n");
+
+        // MBR records a basic volume in HKLM\SYSTEM\MountedDevices as
+        // {disk signature + partition starting byte offset}. --expand preserves
+        // the signature but changes the offset of anything it relocates, so the
+        // clone's copied map no longer matches and mountmgr assigns a fresh
+        // letter at first boot. GPT is immune (letters follow the partition
+        // GUID, which is preserved), and --new-ids clears the map deliberately —
+        // so this only bites MBR in the default identity mode, where the clone
+        // cannot be mounted to repair it. All that is left is to say so.
+        if (plan.sourceDisk.style == PARTITION_STYLE_MBR && !plan.opts.newIds)
+        {
+            for (const auto& planned : plan.parts)
+            {
+                if (planned.targetOffset == planned.src.offset || IsRecoveryPartition(plan, planned))
+                {
+                    continue;
+                }
+
+                wprintf(L"  Drive letters: an MBR data partition is being relocated, and MBR records\n"
+                        L"                 drive letters by partition offset. On the clone it may come\n"
+                        L"                 back under a DIFFERENT letter, breaking anything that hard-\n"
+                        L"                 codes its path. Reassign it in Disk Management after the\n"
+                        L"                 first boot, or use --new-ids (which resets that map).\n\n");
+                break;
+            }
+        }
+
         if (RecoveryRegistrationInvalidated(plan))
         {
             if (plan.opts.newIds)

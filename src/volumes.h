@@ -19,6 +19,7 @@ namespace DiskClone
     {
         std::wstring guidPath;                 // \\?\Volume{...}\  (trailing backslash)
         std::wstring letters;                  // display string: "C:", or folder mounts
+        std::wstring label;                    // filesystem label, e.g. "Backup" (may be empty)
         std::vector<std::wstring> mountPaths;  // raw mount paths incl. trailing backslash
         int diskNumber{ -1 };                  // -1 if multi-disk or unknown
         uint64_t offset{ 0 };                  // extent start on that disk

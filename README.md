@@ -13,7 +13,8 @@ touches nothing but inbox Windows APIs.
 The central use case: clone your **running** system boot drive onto a bigger drive
 (HDD → SSD, small SSD → big SSD) and boot from the result.
 
-- **Architectures:** x64 (AMD64) and ARM64
+- **Architectures:** x64 (AMD64) and ARM64 — both [validated on real
+  hardware](#validated-hardware)
 - **Buses:** SATA, NVMe, USB, RAID — anything exposed as `\\.\PhysicalDriveN`
 - **Partition styles:** GPT/UEFI and MBR/BIOS, both kept bootable
 - **Live cloning:** the running OS disk is snapshotted with VSS (copy-type backup,
@@ -161,7 +162,14 @@ diskclone harvest-drivers D:\NewMachineDrivers
 
 This runs inbox `pnputil /export-driver *`, pulling every third-party package
 out of that machine's driver store — everything its OEM and Windows Update
-installed for that hardware.
+installed for that hardware. It also writes a `diskclone-harvest.txt` marker
+recording the machine name and SMBIOS model, because harvesting on the wrong
+machine is otherwise invisible: an export taken on the cloning workstation looks
+identical to one taken on the destination, and the mistake only surfaces later
+as missing hardware. `--drivers` **requires** that marker, so it cannot be
+pointed at an arbitrary directory that merely happens to contain a `.inf`, and
+the clone plan prints the recorded machine so a mismatch is visible before you
+confirm.
 
 **2. On the SOURCE machine**, clone to the new disk, staging those drivers and
 dropping the source's OEM payload:
@@ -215,16 +223,37 @@ The tool refuses to run (exit 3, before any write) when:
 - the source has MBR extended/logical partitions
 - the target is smaller than the source layout requires (no shrinking in v1)
 
-Destructive work additionally requires typing the target disk number, unless
-`--force`. Both disks' identities (serial, model, size, sector size, partition
-style, disk ID) are re-verified after the confirmation prompt, immediately
-before the first destructive operation — a disk swapped during the prompt is
-detected and refused.
+Before any destructive work, the plan and the confirmation prompt both list what
+the target currently holds — partition sizes, drive letters and volume labels —
+and confirming requires typing one of those **volume labels** back (falling back
+to the disk number only when the target has no labels), unless `--force`.
+Challenging on the label rather than the disk number is deliberate: the disk
+number is the same token just typed on the command line, so a mistyped one
+confirms itself, whereas the label has to be read off the listing. It is an
+attention check rather than proof of identity — the label is on screen — but it
+is the step at which someone notices the disk is their backup drive.
+
+Both disks' identities (serial, model, size, sector size, partition style, disk
+ID) are re-verified after the confirmation prompt, immediately before the first
+destructive operation — a disk swapped during the prompt is detected and refused.
 
 Consistency guarantees: **all** NTFS source volumes are VSS-snapshotted (not
 just the system disk — a mounted data disk is equally torn by a live copy).
 If a volume cannot be snapshotted, it is exclusively locked for the copy or
 the clone fails; a mounted, writable volume is never silently copied.
+
+That rule covers **every** source volume, not only the NTFS ones. Partitions
+copied raw — the ESP on any UEFI disk, plus ReFS and unrecognized filesystems —
+cannot be shadow-copied at all (VSS needs NTFS/ReFS; an ESP is FAT32), so their
+volumes are exclusively locked for the duration of the copy instead. Those locks
+are taken *before* the target is touched, so a volume that refuses to lock
+aborts the clone with the target intact rather than mid-copy.
+
+When the source is **not** the running OS — a foreign disk on a dock, say — a
+VSS failure is no longer fatal: nothing is writing to an idle disk, so an
+exclusive lock delivers the same consistency a snapshot would, and the copy falls
+back to it. For a live source there is no such fallback, and VSS failing is still
+fatal, because the running OS volume can never be locked.
 
 ## Known v1 limitations
 
@@ -242,6 +271,32 @@ the clone fails; a mounted, writable volume is never silently copied.
 - In default identity mode a relocated recovery partition needs one manual
   `reagentc /disable && reagentc /enable` after first boot; only `--new-ids`
   can repair it automatically.
+
+## Validated hardware
+
+Both architectures are built and smoke-tested in CI, but "builds" and "the clone
+boots" are different claims. The following have been exercised live — cloning a
+running system disk and booting from the result:
+
+| Architecture | Platform | Storage | Exercised |
+|---|---|---|---|
+| ARM64 | Asus Zenbook A16 — Snapdragon X2 Elite | Samsung NVMe | Live clone of the running system disk onto a larger drive, booted from the clone |
+| ARM64 | HP Omnibook X — Snapdragon X2 Elite | Samsung NVMe | Live clone of the running system disk onto a larger drive, booted from the clone |
+| x64 | Dell Precision 7560 — Intel Core i9, 11th generation | Dual Samsung 990 NVMe | `harvest-drivers` and `--drivers` against a real Windows image |
+
+**Reports of additional validated hardware are very much appreciated.** Open an
+issue with the architecture, the chipset or laptop model, the source and target
+disk types and buses (NVMe / SATA / USB enclosure), the partition style
+(GPT or MBR), and which options you used. Storage-controller and USB-bridge
+behaviour is precisely the class of problem that no single developer can cover
+alone — misreported sector sizes, devices that refuse the offline attribute, and
+volumes that will not lock all show up as hardware-specific surprises.
+
+Scope worth stating plainly: between them these runs cover the core path — plan,
+VSS snapshot, copy, partition-table authoring, booting the result — and the
+driver-harvest flow. Two things have still never run against real hardware:
+`--strip-oem`, and the exclusive locking of non-NTFS source volumes (the ESP)
+added most recently. See [AI assistance](#ai-assistance).
 
 ## Installing
 
@@ -354,6 +409,55 @@ than carrying one binary between them.
 - The target disk is set offline (persist) for the copy, which both permits raw writes
   and prevents automount interference; devices that reject the offline attribute fall
   back to per-volume lock/dismount with held handles.
+
+## AI assistance
+
+Parts of this project were built with AI assistance (Anthropic's Claude),
+concentrated in two areas:
+
+**Automated testing.** The end-to-end VHDX test (`tests/vhd-test.ps1`) and the
+CI smoke tests were extended with AI help — most usefully with coverage for
+`--expand` partition relocation and its payload integrity, which previously had
+none at all: the original test's only partition never moved, so the relocation
+code path went entirely unexercised.
+
+**Security and functional hardening.** The codebase was put through a
+multi-agent adversarial review across five lenses — same-machine cloning,
+machine-to-machine cloning, cloning via a third machine, accidental user error,
+and malicious abuse. Every candidate finding was then handed to a separate agent
+whose instructions were to *refute* it and to default to "refuted" unless it
+could positively demonstrate the defect was real and reachable. Roughly a third
+of the initial findings died at that stage, including several plausible-sounding
+ones. The survivors produced fixes across error reporting, pre-flight validation,
+source-volume locking, drive-letter handling, and the destructive confirmation
+prompt.
+
+### What that does and does not mean
+
+This matters for a tool that erases disks, so it is worth being precise about the
+limits:
+
+- **The review was static.** Agents read code; they did not run it. It can find
+  logic errors, wrong messages, and unreachable guarantees. It cannot find what
+  only appears when real hardware, real firmware, and a real Windows install are
+  involved.
+- **Some paths still have no runtime coverage.** `--strip-oem` and the exclusive
+  locking of non-NTFS source volumes have never executed against a real Windows
+  image, because exercising them requires a physical second disk and a real
+  installation. CI's VHDX test covers the copy path, partition-table authoring,
+  `--expand` relocation and identity preservation — and nothing beyond that; in
+  particular its only raw-copied partition is an MSR, which has no volume, so
+  the source-locking path is never reached there either. A green CI badge should
+  be read with that scope in mind. See
+  [Validated hardware](#validated-hardware) for what has been run live.
+- **"No security findings" is a bounded claim.** The security lens surfaced
+  nothing that crossed a privilege boundary, but this tool requires
+  administrator rights to run at all, so its threat model is an administrator
+  operating on their own disks. Admin-to-admin is not a boundary crossing. That
+  is not the same as saying the code is unbreakable.
+
+Every AI-proposed change was reviewed before landing, and the human author
+remains responsible for the result. Bug reports are welcome and expected.
 
 ## License
 
