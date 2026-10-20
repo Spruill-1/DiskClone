@@ -39,6 +39,18 @@ param(
 $ErrorActionPreference = 'Stop'
 $ExePath = (Resolve-Path $ExePath).Path
 
+# Fail fast and say why. Unelevated, every round dies on its first diskpart
+# call, and PowerShell 7 reports that as "StandardOutputEncoding is only
+# supported when standard output is redirected" (its retry through the shell
+# for a UAC prompt cannot coexist with the piped output), which names nothing
+# about elevation.
+$principal = [Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()
+if (-not $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
+    Write-Output 'ERROR: run this test from an elevated (Administrator) prompt - diskpart and diskclone both require it.'
+    Write-Output 'RESULT: FAIL'
+    exit 1
+}
+
 $msrType = '{e3c9e316-0b5c-4db8-817d-f92df00215ae}'
 $winreType = '{de94bba4-06d1-4d40-a16a-bfd50179d6ac}'
 
