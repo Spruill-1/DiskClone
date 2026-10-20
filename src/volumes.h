@@ -50,6 +50,44 @@ namespace DiskClone
     FsKind SniffFilesystem(HANDLE disk, uint64_t partitionOffset, uint32_t sectorSize);
     const wchar_t* FsKindName(FsKind kind);
 
+    // Where an NTFS volume's allocation actually ends, from the volume bitmap.
+    struct VolumeAllocationTail
+    {
+        uint64_t highestAllocatedLcn{ 0 };      // cluster number, for fsutil volume querycluster
+        uint64_t allocationCeilingBytes{ 0 };   // end of that cluster: smallest size that still holds every cluster
+    };
+
+    // How far up the volume allocation currently reaches. A shrink below this
+    // must RELOCATE what sits above the new size — which NTFS does routinely
+    // for ordinary files, and refuses outright for immovable ones. So this is
+    // emphatically NOT a hard floor on its own: it is the mark whose OCCUPANT
+    // decides whether a shrink succeeds, which is why it is reported together
+    // with the cluster number to hand to `fsutil volume querycluster`. Free
+    // space alone cannot answer the question either way.
+    //
+    // Strictly read-only: opens the volume for read, takes NO lock (a
+    // diagnostic needs no consistent image) and only reads the bitmap. Returns
+    // nullopt for a non-NTFS or unreadable volume — this feeds a refusal
+    // message, and a diagnostic must never turn a clean refusal into a crash,
+    // so every failure degrades to "no diagnostic" rather than throwing.
+    std::optional<VolumeAllocationTail> QueryVolumeAllocationTail(const std::wstring& guidPath);
+
+    struct ImmovableFile
+    {
+        const wchar_t* name;
+        uint64_t bytes;
+    };
+
+    // The files NTFS refuses to relocate during a shrink, with their actual
+    // sizes on this volume. Knowing the shrink floor is only half an answer —
+    // the other half is which files put it there and how to get rid of them,
+    // and these three account for nearly every "why won't it shrink?" case.
+    // Sizes come from GetFileAttributesEx, which reads metadata without
+    // opening the file: pagefile.sys and hiberfil.sys cannot be opened at all
+    // while in use, so anything handle-based would report nothing. Absent
+    // files are simply omitted; an empty result is a normal answer.
+    std::vector<ImmovableFile> QueryImmovableFiles(const std::wstring& guidPath);
+
     // Lock + dismount a volume and keep the handle (fallback target-prep path).
     wil::unique_hfile LockAndDismountVolume(const std::wstring& guidPath);
 

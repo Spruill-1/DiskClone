@@ -56,7 +56,8 @@ namespace
             L"diskclone %s - clone physical disks on Windows, preserving bootability\n\n"
             L"Usage:\n"
             L"  diskclone list\n"
-            L"  diskclone clone --source N --target N [--expand] [--new-ids] [--force] [--dry-run]\n"
+            L"  diskclone clone --source N --target N [--expand | --compact] [--new-ids]\n"
+            L"                                        [--force] [--dry-run]\n"
             L"                                        [--strip-oem] [--drivers DIR]\n"
             L"  diskclone harvest-drivers DIR\n"
             L"  diskclone help\n"
@@ -69,6 +70,8 @@ namespace
             L"  --target N   target physical disk number - ALL DATA ON IT IS DESTROYED\n"
             L"  --expand     grow the Windows partition to fill a larger target;\n"
             L"               trailing partitions (e.g. WinRE) are relocated to the disk end\n"
+            L"  --compact    pack the partitions after the Windows partition down against it,\n"
+            L"               closing unallocated gaps so the layout fits a SMALLER target\n"
             L"  --new-ids    stamp fresh disk/partition IDs and repair boot files with bcdboot\n"
             L"               so source and clone can stay connected side by side\n"
             L"  --force      skip the interactive confirmation\n"
@@ -118,6 +121,21 @@ namespace
             L"  --new-ids    The clone gets a fresh identity, comes online immediately, and\n"
             L"               its boot files are rebuilt with bcdboot. Use this when source\n"
             L"               and clone should stay connected side by side.\n\n"
+            L"Cloning to a SMALLER disk:\n"
+            L"  Partition lengths are copied verbatim, so what must fit on the target is\n"
+            L"  the source's LAYOUT, not the bytes in use on it. Free space inside the\n"
+            L"  Windows volume does not help on its own.\n"
+            L"    1. Shrink the Windows volume yourself (Disk Management -> Shrink Volume,\n"
+            L"       or diskpart). diskclone never writes to the source disk, so this step\n"
+            L"       cannot be automated away.\n"
+            L"    2. That leaves the trailing partitions (WinRE and friends) stranded at\n"
+            L"       the old end of the disk, and no inbox tool can move a partition.\n"
+            L"       --compact does: it packs everything after the Windows partition down\n"
+            L"       against it, closing the gap you just made.\n"
+            L"         diskclone clone --source 0 --target 1 --compact --new-ids\n"
+            L"  No partition changes size, so no filesystem is touched - --compact only\n"
+            L"  rewrites the partition table. If the target still does not fit, the refusal\n"
+            L"  tells you exactly how much further to shrink.\n\n"
             L"Moving to a DIFFERENT machine:\n"
             L"  Not supported, and three things do not travel with a clone: Windows\n"
             L"  activation, the source vendor's OEM layer, and the destination machine's\n"
@@ -135,7 +153,8 @@ namespace
             L"  confirm. Activation you must still sort out yourself.\n\n"
             L"Recovery environment:\n"
             L"  Windows locates WinRE by disk ID plus a byte offset, so a clone that moves\n"
-            L"  the recovery partition (--expand) or restamps the disk identity (--new-ids)\n"
+            L"  the recovery partition (--expand, --compact) or restamps the disk identity\n"
+            L"  (--new-ids)\n"
             L"  leaves that registration stale - 'Reset this PC' and Advanced Startup stop\n"
             L"  finding it. --new-ids repairs this for you; in the default mode diskclone\n"
             L"  prints the two reagentc commands to run once after the first boot.\n\n"
@@ -157,11 +176,14 @@ namespace
             L"  and size shown in the tooltip).\n\n");
         wprintf(
             L"Exit codes:\n"
-            L"  0  success                    4  VSS failure (target untouched)\n"
-            L"  1  usage error                5  copy/I-O error\n"
-            L"  2  not elevated               6  finalization error (data copy succeeded)\n"
-            L"  3  safety refusal (target     130  cancelled by user\n"
-            L"     untouched)\n\n"
+            L"    0  success\n"
+            L"    1  usage error\n"
+            L"    2  not elevated\n"
+            L"    3  safety refusal (target untouched)\n"
+            L"    4  source could not be snapshotted or locked (target untouched)\n"
+            L"    5  copy/I-O error (message says whether the target was wiped)\n"
+            L"    6  finalization error (data copy succeeded)\n"
+            L"  130  cancelled by user\n\n"
             L"Full documentation: https://github.com/Spruill-1/DiskClone\n");
         return 0;
     }
@@ -219,6 +241,7 @@ namespace
             L"                @{ t = '--source';  d = 'Source physical disk number' },\n"
             L"                @{ t = '--target';  d = 'Target disk number - ALL DATA ON IT IS DESTROYED' },\n"
             L"                @{ t = '--expand';  d = 'Grow the Windows partition to fill a larger target' },\n"
+            L"                @{ t = '--compact'; d = 'Pack partitions down to fit a smaller target' },\n"
             L"                @{ t = '--new-ids'; d = 'Fresh disk IDs so source and clone can stay attached together' },\n"
             L"                @{ t = '--force';   d = 'Skip the interactive confirmation' },\n"
             L"                @{ t = '--dry-run'; d = 'Print the clone plan without touching anything' },\n"
@@ -313,9 +336,13 @@ namespace
 
     // Strict decimal parse: the ENTIRE token must be digits (no trailing
     // garbage, no hex, no sign) — "3x" or "0x2" must never quietly select a disk.
+    // The leading-digit check is what enforces "no sign": wcstoul on its own
+    // would accept "+3", "-3" (wrapped to a huge value), and leading whitespace.
+    // Trailing whitespace is tolerated because the confirmation line from
+    // fgetws keeps its newline.
     bool ParseDiskNumber(const wchar_t* text, int& parsedNumber)
     {
-        if (!text || !*text) { return false; }
+        if (!text || *text < L'0' || *text > L'9') { return false; }
         wchar_t* parseEnd = nullptr;
         unsigned long value = wcstoul(text, &parseEnd, 10);
         if (parseEnd == text || value > 255) { return false; }
@@ -500,7 +527,7 @@ namespace
                 }
                 catch (const Error& lockError)
                 {
-                    throw Error(ExitCode::VssFailure,
+                    throw Error(ExitCode::SourceConsistencyFailure,
                         L"no VSS snapshot is available for " + lockVolume +
                         L", and it cannot be locked for a consistent copy either - the clone would "
                         L"be torn.\n" + lockError.Message() +
@@ -533,7 +560,7 @@ namespace
             }
             catch (const Error& lockError)
             {
-                throw Error(ExitCode::VssFailure,
+                throw Error(ExitCode::SourceConsistencyFailure,
                     L"cannot lock the source volume at offset " + FormatBytes(planned.src.offset) +
                     L" (" + planned.srcVolumeGuidPath + L") for a consistent raw copy.\n" +
                     lockError.Message() +
@@ -796,19 +823,30 @@ int wmain(int argc, wchar_t** argv)
             for (int i = 2; i < argc; ++i)
             {
                 std::wstring arg = argv[i];
-                if (arg == L"--source" && i + 1 < argc)
+                const bool takesValue = arg == L"--source" || arg == L"--target" || arg == L"--drivers";
+                if (takesValue && i + 1 >= argc)
                 {
-                    if (!ParseDiskNumber(argv[++i], opts.source)) { Usage(); return 1; }
+                    fwprintf(stderr, L"%s needs a value\n", arg.c_str());
+                    Usage();
+                    return 1;
                 }
-                else if (arg == L"--target" && i + 1 < argc)
+
+                if (arg == L"--source" || arg == L"--target")
                 {
-                    if (!ParseDiskNumber(argv[++i], opts.target)) { Usage(); return 1; }
+                    int& diskNumber = arg == L"--source" ? opts.source : opts.target;
+                    if (!ParseDiskNumber(argv[++i], diskNumber))
+                    {
+                        fwprintf(stderr, L"%s: not a disk number: %s\n", arg.c_str(), argv[i]);
+                        Usage();
+                        return 1;
+                    }
                 }
-                else if (arg == L"--drivers" && i + 1 < argc)
+                else if (arg == L"--drivers")
                 {
                     opts.driversPath = FullPath(argv[++i]);
                 }
                 else if (arg == L"--expand") { opts.expand = true; }
+                else if (arg == L"--compact") { opts.compact = true; }
                 else if (arg == L"--new-ids") { opts.newIds = true; }
                 else if (arg == L"--force") { opts.force = true; }
                 else if (arg == L"--dry-run") { opts.dryRun = true; }
@@ -824,6 +862,19 @@ int wmain(int argc, wchar_t** argv)
             if (opts.source < 0 || opts.target < 0)
             {
                 Usage();
+                return static_cast<int>(ExitCode::Usage);
+            }
+
+            // --expand packs trailing partitions against the END of a larger
+            // target and grows Windows into the space; --compact packs them
+            // down against Windows to fit a smaller one. Same partitions,
+            // opposite directions — asking for both is a contradiction, not a
+            // preference to resolve silently.
+            if (opts.expand && opts.compact)
+            {
+                fwprintf(stderr,
+                    L"--expand and --compact are mutually exclusive: one grows the layout to fill a\n"
+                    L"larger target, the other packs it down to fit a smaller one.\n");
                 return static_cast<int>(ExitCode::Usage);
             }
 

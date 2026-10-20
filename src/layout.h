@@ -2,11 +2,12 @@
 
 // The planning brain. BuildClonePlan runs the read-only safety gauntlet and
 // produces an immutable ClonePlan describing exactly what the clone will do:
-// per-partition source→target mapping, copy strategy, --expand relocation,
-// and the identity (disk GUID / MBR signature, partition GUIDs) to stamp on
-// the target. Everything destructive elsewhere consumes this plan verbatim —
+// per-partition source→target mapping, copy strategy, --expand / --compact
+// relocation, and the identity (disk GUID / MBR signature, partition GUIDs) to
+// stamp on the target. Everything destructive elsewhere consumes this plan verbatim —
 // including which partition is "the Windows partition", identified exactly
-// once here so --expand sizing and --new-ids finalization can never disagree.
+// once here so --expand sizing, --compact packing and --new-ids finalization
+// can never disagree.
 
 #include "disks.h"
 #include "volumes.h"
@@ -27,7 +28,8 @@ namespace DiskClone
         CopyStrategy strategy{ CopyStrategy::Raw };
         FsKind fs{ FsKind::Unknown };
         bool isWindowsPartition{ false };
-        std::wstring srcVolumeGuidPath;    // empty if no volume (MSR)
+        std::wstring srcVolumeGuidPath;    // empty if no volume (MSR); has a TRAILING BACKSLASH
+        std::wstring srcVolumeLetter;      // "C:" when the volume has one, else empty
     };
 
     struct CloneOptions
@@ -35,6 +37,7 @@ namespace DiskClone
         int source{ -1 };
         int target{ -1 };
         bool expand{ false };
+        bool compact{ false };   // pack trailing partitions down; mutually exclusive with expand
         bool newIds{ false };
         bool force{ false };
         bool dryRun{ false };
@@ -94,7 +97,7 @@ namespace DiskClone
     // True when the clone's copied ReAgent.xml will no longer locate WinRE.
     // ReAgent.xml pins the recovery environment by (disk identity, absolute
     // byte offset), so either restamping the identity (--new-ids) or moving
-    // the recovery partition (--expand) invalidates it.
+    // the recovery partition (--expand up, --compact down) invalidates it.
     bool RecoveryRegistrationInvalidated(const ClonePlan& plan);
 
     // Serializes the target DRIVE_LAYOUT_INFORMATION_EX for SET_DRIVE_LAYOUT_EX.

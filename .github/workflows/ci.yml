@@ -78,10 +78,11 @@ jobs:
           # appends 'exit $LASTEXITCODE', so reset it or the step fails.
           exit 0
 
-      # Full end-to-end clone verification on scratch VHDX disks (GPT + MBR
-      # rounds). Runners execute elevated; the test needs only inbox diskpart
-      # and the Storage cmdlets — no Hyper-V.
-      - name: VHD clone test (GPT + MBR)
+      # Full end-to-end clone verification on scratch VHDX disks (GPT, MBR,
+      # COMPACT, and the dry-run SHRINKADVICE refusal). Runners execute
+      # elevated; the test needs only inbox diskpart and the Storage cmdlets —
+      # no Hyper-V.
+      - name: VHD clone test (GPT, MBR, compact, shrink advice)
         if: matrix.platform == 'x64' && matrix.configuration == 'Release'
         shell: powershell
         run: .\tests\vhd-test.ps1 -ExePath .\x64\Release\diskclone.exe

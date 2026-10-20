@@ -21,7 +21,7 @@ namespace DiskClone
                 }
                 catch (const winrt::hresult_error& e)
                 {
-                    ThrowHr(ExitCode::VssFailure, L"init_apartment failed", e.code());
+                    ThrowHr(ExitCode::SourceConsistencyFailure, L"init_apartment failed", e.code());
                 }
             }
             ~ApartmentGuard() { winrt::uninit_apartment(); }
@@ -32,7 +32,7 @@ namespace DiskClone
 
         void CheckHr(HRESULT hr, const wchar_t* what)
         {
-            if (FAILED(hr)) { ThrowHr(ExitCode::VssFailure, what, hr); }
+            if (FAILED(hr)) { ThrowHr(ExitCode::SourceConsistencyFailure, what, hr); }
         }
 
         void WaitAsync(IVssAsync* asyncRaw, const wchar_t* what)
@@ -44,7 +44,7 @@ namespace DiskClone
             CheckHr(async->QueryStatus(&asyncStatus, nullptr), what);
             if (asyncStatus != VSS_S_ASYNC_FINISHED)
             {
-                ThrowHr(ExitCode::VssFailure, what, asyncStatus);
+                ThrowHr(ExitCode::SourceConsistencyFailure, what, asyncStatus);
             }
         }
     }
@@ -72,7 +72,7 @@ namespace DiskClone
             nullptr, EOAC_NONE, nullptr);
         if (FAILED(hr) && hr != RPC_E_TOO_LATE)
         {
-            ThrowHr(ExitCode::VssFailure, L"CoInitializeSecurity failed", hr);
+            ThrowHr(ExitCode::SourceConsistencyFailure, L"CoInitializeSecurity failed", hr);
         }
 
         CheckHr(CreateVssBackupComponents(components.put()), L"CreateVssBackupComponents failed");

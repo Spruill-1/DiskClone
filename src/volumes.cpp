@@ -276,6 +276,107 @@ namespace DiskClone
         }
     }
 
+    std::optional<VolumeAllocationTail> QueryVolumeAllocationTail(const std::wstring& guidPath)
+    {
+        wil::unique_hfile volume = OpenVolumeNoTrailingSlash(guidPath, GENERIC_READ);
+        if (!volume) { return std::nullopt; }
+
+        NTFS_VOLUME_DATA_BUFFER volumeData{};
+        DWORD bytesReturned = 0;
+        if (!DeviceIoControl(volume.get(), FSCTL_GET_NTFS_VOLUME_DATA, nullptr, 0,
+                &volumeData, sizeof(volumeData), &bytesReturned, nullptr))
+        {
+            return std::nullopt;
+        }
+
+        const uint64_t clusterSize = static_cast<uint64_t>(volumeData.BytesPerCluster);
+        if (clusterSize == 0) { return std::nullopt; }
+
+        // Walk the whole bitmap tracking the last set bit. Scanning forward
+        // rather than seeking backward from the end keeps this identical in
+        // shape to the copy engine's bitmap walk; the cost is one pass of
+        // ~1 bit per cluster (about 60 MiB of FSCTL output for a 2 TiB volume),
+        // paid only on a refusal path that is about to send the user off to
+        // run a shrink that takes far longer.
+        const uint32_t kBitmapChunk = 4 * 1024 * 1024;
+        std::vector<uint8_t> bitmapBuffer(sizeof(VOLUME_BITMAP_BUFFER) + kBitmapChunk);
+        uint64_t nextLcn = 0;
+        uint64_t highestAllocated = 0;
+        bool sawAllocated = false;
+        bool moreChunks = true;
+        while (moreChunks)
+        {
+            STARTING_LCN_INPUT_BUFFER startingLcn{};
+            startingLcn.StartingLcn.QuadPart = static_cast<LONGLONG>(nextLcn);
+            DWORD bitmapBytes = 0;
+            BOOL succeeded = DeviceIoControl(volume.get(), FSCTL_GET_VOLUME_BITMAP,
+                &startingLcn, sizeof(startingLcn),
+                bitmapBuffer.data(), static_cast<DWORD>(bitmapBuffer.size()), &bitmapBytes, nullptr);
+            DWORD errorCode = succeeded ? ERROR_SUCCESS : GetLastError();
+            if (!succeeded && errorCode != ERROR_MORE_DATA) { return std::nullopt; }
+
+            moreChunks = !succeeded;   // ERROR_MORE_DATA -> more chunks follow
+
+            auto* bitmap = reinterpret_cast<VOLUME_BITMAP_BUFFER*>(bitmapBuffer.data());
+            uint64_t baseCluster = static_cast<uint64_t>(bitmap->StartingLcn.QuadPart);
+            uint64_t clusterCount = static_cast<uint64_t>(bitmap->BitmapSize.QuadPart);
+            uint64_t usableBits = std::min<uint64_t>(clusterCount,
+                (bitmapBytes - offsetof(VOLUME_BITMAP_BUFFER, Buffer)) * 8ull);
+            for (uint64_t bit = 0; bit < usableBits; ++bit)
+            {
+                if ((bitmap->Buffer[bit >> 3] >> (bit & 7)) & 1)
+                {
+                    highestAllocated = baseCluster + bit;
+                    sawAllocated = true;
+                }
+            }
+
+            nextLcn = baseCluster + usableBits;
+            if (usableBits == 0) { break; }
+        }
+
+        if (!sawAllocated) { return std::nullopt; }
+
+        VolumeAllocationTail tail;
+        tail.highestAllocatedLcn = highestAllocated;
+        // The END of that cluster: shrinking to exactly this size still keeps
+        // every allocated cluster inside the volume.
+        tail.allocationCeilingBytes = (highestAllocated + 1) * clusterSize;
+        return tail;
+    }
+
+    std::vector<ImmovableFile> QueryImmovableFiles(const std::wstring& guidPath)
+    {
+        // Ordered largest-impact first, which is also the order a user should
+        // deal with them: hibernation is one command, the pagefile needs a
+        // dialog, and swapfile.sys follows the pagefile setting rather than
+        // having its own control.
+        static constexpr const wchar_t* kCandidates[] =
+        {
+            L"hiberfil.sys",
+            L"pagefile.sys",
+            L"swapfile.sys",
+        };
+
+        std::wstring root = guidPath;
+        if (!root.empty() && root.back() != L'\\') { root.push_back(L'\\'); }
+
+        std::vector<ImmovableFile> found;
+        for (const wchar_t* candidate : kCandidates)
+        {
+            WIN32_FILE_ATTRIBUTE_DATA attributes{};
+            if (!GetFileAttributesExW((root + candidate).c_str(), GetFileExInfoStandard, &attributes))
+            {
+                continue;   // absent, or not ours to see: not a diagnostic failure
+            }
+
+            uint64_t bytes = (static_cast<uint64_t>(attributes.nFileSizeHigh) << 32) | attributes.nFileSizeLow;
+            if (bytes > 0) { found.push_back({ candidate, bytes }); }
+        }
+
+        return found;
+    }
+
     wil::unique_hfile LockAndDismountVolume(const std::wstring& guidPath)
     {
         wil::unique_hfile volumeHandle = OpenVolumeNoTrailingSlash(guidPath, GENERIC_READ | GENERIC_WRITE);

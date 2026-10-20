@@ -53,10 +53,11 @@ namespace DiskClone
         Ok = 0,
         Usage = 1,
         NotElevated = 2,
-        SafetyRefusal = 3,     // nothing was written to the target
-        VssFailure = 4,        // snapshots are taken before target prep, so also nothing written
-        CopyFailure = 5,       // the error text states whether the target was already wiped
-        FinalizeFailure = 6,   // data copy succeeded; message carries manual recovery commands
+        SafetyRefusal = 3,              // nothing was written to the target
+        SourceConsistencyFailure = 4,   // source could be neither snapshotted nor locked; proven
+                                        // before target prep, so also nothing written
+        CopyFailure = 5,                // the error text states whether the target was already wiped
+        FinalizeFailure = 6,            // data copy succeeded; message carries manual recovery commands
         UserAbort = 130,
     };
 

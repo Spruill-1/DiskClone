@@ -20,6 +20,13 @@ permissions:
 jobs:
   release:
     runs-on: windows-latest
+    # The environment is what the Azure federated credential trusts: its OIDC
+    # subject is repo:Spruill-1@62445444/DiskClone@1324290619:environment:release
+    # (GitHub's immutable-subject format, which embeds the owner and repository
+    # IDs so a renamed or recreated repo cannot inherit the trust). A tag-based
+    # subject would have to name each tag exactly (federated credentials take no
+    # wildcards), so it would need a new credential for every release.
+    environment: release
     steps:
       - name: Checkout (with WIL submodule)
         uses: actions/checkout@v5
@@ -35,14 +42,16 @@ jobs:
       - name: Build ARM64
         run: msbuild DiskClone.sln /m /warnaserror /p:Configuration=Release /p:Platform=ARM64
 
-      # Federated credential - no client secret is stored. The signing action
-      # picks this login up through DefaultAzureCredential.
+      # Federated credential - no client secret is stored, and the IDs below are
+      # identifiers, not credentials, so they live in the release environment as
+      # plain variables. The signing action picks this login up through
+      # DefaultAzureCredential.
       - name: Azure login (OIDC)
         uses: azure/login@v3
         with:
-          client-id: ${{ secrets.AZURE_CLIENT_ID }}
-          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
-          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+          client-id: ${{ vars.AZURE_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
 
       # Azure Artifact Signing (renamed from Trusted Signing in January 2026;
       # the account input is 'signing-account-name' - 'trusted-signing-account-name'
@@ -52,9 +61,9 @@ jobs:
       - name: Sign binaries
         uses: azure/artifact-signing-action@v2
         with:
-          endpoint: ${{ vars.AZURE_SIGNING_ENDPOINT }}
-          signing-account-name: ${{ vars.AZURE_SIGNING_ACCOUNT }}
-          certificate-profile-name: ${{ vars.AZURE_CERT_PROFILE }}
+          endpoint: ${{ vars.SIGNING_ENDPOINT }}
+          signing-account-name: ${{ vars.SIGNING_ACCOUNT }}
+          certificate-profile-name: ${{ vars.SIGNING_PROFILE }}
           files: |
             ${{ github.workspace }}\x64\Release\diskclone.exe
             ${{ github.workspace }}\ARM64\Release\diskclone.exe

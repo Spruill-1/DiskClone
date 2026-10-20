@@ -190,7 +190,10 @@ namespace DiskClone
         //
         // recoveryMount is owned by the caller so that a failure here can keep
         // the temp drive letters mounted for the printed recovery commands.
-        void RepointCloneWinre(const ClonePlan& plan, wchar_t windowsLetter, TempMount& recoveryMount)
+        //
+        // Returns whether a registration was actually rewritten, so the closing
+        // summary only offers the fallback when there was something to repair.
+        bool RepointCloneWinre(const ClonePlan& plan, wchar_t windowsLetter, TempMount& recoveryMount)
         {
             // A dedicated recovery partition first; otherwise WinRE lives on
             // the Windows partition itself (<win>:\Recovery\WindowsRE).
@@ -232,7 +235,7 @@ namespace DiskClone
                 // Nothing registered means nothing broken — WinRE was already
                 // absent or disabled on the source.
                 fwprintf(stderr, L"No WinRE image on the clone; skipping recovery re-registration.\n");
-                return;
+                return false;
             }
 
             std::wstring command = System32Path(L"reagentc.exe") +
@@ -251,6 +254,7 @@ namespace DiskClone
             }
 
             fwprintf(stderr, L"Recovery environment re-registered on the clone.\n");
+            return true;
         }
     }
 
@@ -318,6 +322,7 @@ namespace DiskClone
 
         // 3. Temp mounts.
         TempMount windowsMount, espMount, recoveryMount;
+        bool winreRepointed = false;
         wchar_t windowsLetter = FindFreeDriveLetter();
         if (!windowsLetter || !MountAt(windowsVolume, windowsLetter, windowsMount))
         {
@@ -382,7 +387,7 @@ namespace DiskClone
 
                 // Re-point WinRE: the copied ReAgent.xml pins it by disk ID and
                 // byte offset, both of which this mode changes.
-                RepointCloneWinre(plan, windowsLetter, recoveryMount);
+                winreRepointed = RepointCloneWinre(plan, windowsLetter, recoveryMount);
                 CheckCancelled();
             }
             else
@@ -458,8 +463,17 @@ namespace DiskClone
         }
 
         wprintf(L"\nClone finalized with new identity. Both disks can remain connected.\n");
-        wprintf(L"Note: if you boot the clone, WinRE may need re-registration there:\n");
-        wprintf(L"      reagentc /disable && reagentc /enable\n");
+        if (winreRepointed)
+        {
+            // /setreimage rewrites ReAgent.xml, but bcdboot has just authored a
+            // fresh BCD store without the source's WinRE boot entry, and whether
+            // Windows recreates that entry on the first boot of a non-generalized
+            // image has not been verified on real hardware. So offer the
+            // fallback as a check, not as a step everyone must run.
+            wprintf(L"WinRE was re-pointed offline. After the first boot from the clone, check it\n");
+            wprintf(L"with 'reagentc /info'; if it does not show Enabled, run (elevated):\n");
+            wprintf(L"      reagentc /disable && reagentc /enable\n");
+        }
     }
 
     void PrintSwapInstructions(const ClonePlan& plan, bool targetOffline)
@@ -541,7 +555,7 @@ namespace DiskClone
                 wprintf(L"     (select disk / select partition / assign letter=R), then:\n");
                 wprintf(L"       reagentc /setreimage /path R:\\Recovery\\WindowsRE\n");
                 wprintf(L"       reagentc /enable\n");
-                wprintf(L"     (--new-ids performs this repair for you and needs none of the above.)\n");
+                wprintf(L"     (--new-ids performs this re-point for you while the clone is mounted.)\n");
             }
         }
     }

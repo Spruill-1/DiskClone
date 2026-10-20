@@ -16,6 +16,18 @@
 # because ReAgent.xml pins WinRE by (disk id, byte offset), the tool must tell
 # the user to re-register it.
 #
+# A third round covers --compact, the mirror case: a 4 GiB source whose layout
+# ends past 3 GiB only because of an unallocated gap, cloned onto a 2 GiB
+# target. It asserts both halves of the contract — the refusal without the flag
+# must name it and quantify the gap, and the clone with it must pack the
+# trailing partition down while changing no partition's LENGTH.
+#
+# A fourth round, SHRINKADVICE, covers the case --compact cannot rescue: the
+# Windows partition alone is larger than the target. It is a pure --dry-run
+# (the refusal happens during planning) asserting the shrink diagnostic - the
+# diskpart size, the allocation-ceiling wording, and that the emitted
+# `fsutil volume querycluster` command actually runs.
+#
 # Requires elevation (the tool itself demands it); GitHub Actions Windows
 # runners already run elevated. Exit code 0 = all assertions passed.
 
@@ -294,6 +306,366 @@ attach vdisk
     }
 }
 
+# --compact is --expand's mirror, and needs the mirror setup: a source whose
+# layout is TOO LONG for the target only because of an unallocated gap, and a
+# target physically smaller than the source. The gap stands in for the space a
+# user frees by shrinking their Windows volume in Disk Management; the trailing
+# recovery partition stands in for what that shrink strands at the old disk end
+# and what no inbox tool can move.
+function Invoke-CompactRound {
+    $Style = 'COMPACT'
+    Write-Output "===== ROUND: $Style ====="
+    $sourceVhd = Join-Path $WorkDir 'clonesrc-compact.vhdx'
+    $targetVhd = Join-Path $WorkDir 'clonetgt-compact.vhdx'
+    try {
+        foreach ($vhd in @($sourceVhd, $targetVhd)) {
+            if (Test-Path $vhd) {
+                "select vdisk file=`"$vhd`"`ndetach vdisk" | diskpart | Out-Null
+                Remove-Item $vhd -Force -ErrorAction SilentlyContinue
+            }
+        }
+
+        # Source 4 GiB, target 2 GiB — the target is HALF the source.
+        $diskpartOutput = @"
+create vdisk file="$sourceVhd" maximum=4096 type=expandable
+attach vdisk
+create vdisk file="$targetVhd" maximum=2048 type=expandable
+attach vdisk
+"@ | diskpart
+
+        $sourceDisk = Find-VhdDisk $sourceVhd
+        $targetDisk = Find-VhdDisk $targetVhd
+        if (-not $sourceDisk -or -not $targetDisk) {
+            Write-Output "diskpart output was:"
+            $diskpartOutput | ForEach-Object { "  $_" }
+            throw "could not find attached VHD disks"
+        }
+        if ([math]::Abs($sourceDisk.Size - 4GB) -gt 200MB -or [math]::Abs($targetDisk.Size - 2GB) -gt 200MB) { throw "size sanity check failed - aborting" }
+        Check "[$Style] target is smaller than the source" ($targetDisk.Size -lt $sourceDisk.Size)
+        Write-Output "source disk: $($sourceDisk.Number) (4 GiB)  target disk: $($targetDisk.Number) (2 GiB)"
+
+        Initialize-Disk -Number $sourceDisk.Number -PartitionStyle GPT
+        New-Partition -DiskNumber $sourceDisk.Number -GptType $msrType -Size 16MB | Out-Null
+        $partition = New-Partition -DiskNumber $sourceDisk.Number -Size 1GB -AssignDriveLetter
+        # Explicit high offset leaves ~2 GiB of unallocated space behind it, so
+        # the source layout ends past 3 GiB and cannot fit the 2 GiB target
+        # until --compact closes that gap.
+        $recoveryPartition = New-Partition -DiskNumber $sourceDisk.Number -GptType $winreType -Size 300MB -Offset 3GB
+        $volume = Format-Volume -Partition $partition -FileSystem NTFS -NewFileSystemLabel 'SRCCOMPACT' -Confirm:$false
+        $sourceLetter = $volume.DriveLetter
+
+        $random = [System.Random]::new(7)
+        New-Item -ItemType Directory -Path "${sourceLetter}:\data" | Out-Null
+        foreach ($i in 1..5) {
+            $bytes = New-Object byte[] (10MB)
+            $random.NextBytes($bytes)
+            [System.IO.File]::WriteAllBytes("${sourceLetter}:\data\file$i.bin", $bytes)
+        }
+        $sourceHashes = Get-ChildItem "${sourceLetter}:\data" | Get-FileHash -Algorithm SHA256 | Sort-Object Path
+        try { Write-VolumeCache -DriveLetter $sourceLetter } catch { }
+
+        Format-Volume -Partition $recoveryPartition -FileSystem NTFS -NewFileSystemLabel 'WINRE' -Confirm:$false | Out-Null
+        Update-HostStorageCache -ErrorAction SilentlyContinue
+        $recoveryPartition = Get-Partition -DiskNumber $sourceDisk.Number -PartitionNumber $recoveryPartition.PartitionNumber
+        $srcRecoveryMount = Get-MountRoot $sourceDisk.Number $recoveryPartition 'compact-src-re'
+        $winreDir = Join-Path $srcRecoveryMount.Root 'Recovery\WindowsRE'
+        New-Item -ItemType Directory -Path $winreDir -Force | Out-Null
+        $wimBytes = New-Object byte[] (32MB)
+        $random.NextBytes($wimBytes)
+        [System.IO.File]::WriteAllBytes((Join-Path $winreDir 'winre.wim'), $wimBytes)
+        $recoveryHash = (Get-FileHash (Join-Path $winreDir 'winre.wim') -Algorithm SHA256).Hash
+        if ($srcRecoveryMount.Selector -match '^[A-Za-z]$') {
+            try { Write-VolumeCache -DriveLetter $srcRecoveryMount.Selector } catch { }
+        }
+
+        $sourceParts = Get-Partition -DiskNumber $sourceDisk.Number | Sort-Object Offset |
+            Select-Object Offset, Size, Type, GptType, Guid
+        $sourceDiskInfo = Get-Disk -Number $sourceDisk.Number
+        $srcRecovery = @($sourceParts) | Where-Object { "$($_.GptType)" -eq $winreType } | Select-Object -First 1
+        $srcData = @($sourceParts) | Sort-Object Size | Select-Object -Last 1
+
+        # 1. Without --compact the layout does not fit, and the refusal must say
+        #    so in terms the user can act on: name the flag, and show the gap.
+        Write-Output "--- diskclone WITHOUT --compact (expect refusal) ---"
+        $refusalOutput = cmd /c "`"$ExePath`" clone --source $($sourceDisk.Number) --target $($targetDisk.Number) --dry-run 2>&1"
+        $refusalExit = $LASTEXITCODE
+        $refusalOutput | ForEach-Object { "$_" }
+        $refusalText = ($refusalOutput -join "`n")
+        Check "[$Style] oversized layout is refused" ($refusalExit -ne 0)
+        Check "[$Style] refusal names --compact as the remedy" ($refusalText -match '--compact')
+        Check "[$Style] refusal reports reclaimable unallocated space" ($refusalText -match 'unallocated space')
+        Check "[$Style] refusal shows the partition table" ($refusalText -match 'Ends at')
+        Check "[$Style] refusal shows each partition's starting offset" ($refusalText -match 'Starts at')
+        # Console output must stay ASCII: a non-ASCII character in a wide string
+        # literal survives the compiler but not the console code page, and lands
+        # in front of the user as mojibake in the one message they most need to
+        # read. Caught exactly that way once already.
+        Check "[$Style] refusal output is pure ASCII" (
+            -not ($refusalText.ToCharArray() | Where-Object { [int]$_ -gt 126 }))
+
+        # 2. With --compact it fits. --new-ids is deliberately NOT used: this
+        #    must work in the identity-preserving mode too.
+        Write-Output "--- diskclone WITH --compact ---"
+        $cloneOutput = cmd /c "`"$ExePath`" clone --source $($sourceDisk.Number) --target $($targetDisk.Number) --compact --force 2>&1"
+        $exitCode = $LASTEXITCODE
+        $cloneOutput | ForEach-Object { "$_" }
+        Write-Output "--- diskclone exit: $exitCode ---"
+        Check "[$Style] clone exit code 0" ($exitCode -eq 0)
+        if ($exitCode -ne 0) { throw "compact clone failed" }
+        Check "[$Style] WinRE re-registration guidance printed" (($cloneOutput -join "`n") -match 'reagentc')
+
+        "select vdisk file=`"$sourceVhd`"`ndetach vdisk" | diskpart | Out-Null
+        Start-Sleep -Seconds 1
+        Set-Disk -Number $targetDisk.Number -IsOffline $false
+        Start-Sleep -Seconds 2
+
+        $targetDiskInfo = Get-Disk -Number $targetDisk.Number
+        Check "[$Style] disk GUID preserved" ($targetDiskInfo.Guid -eq $sourceDiskInfo.Guid)
+        $targetParts = Get-Partition -DiskNumber $targetDisk.Number | Sort-Object Offset |
+            Select-Object Offset, Size, Type, GptType, Guid
+        Check "[$Style] partition count preserved" (@($targetParts).Count -eq @($sourceParts).Count)
+
+        $tgtRecovery = @($targetParts) | Where-Object { "$($_.GptType)" -eq $winreType } | Select-Object -First 1
+        $tgtData = @($targetParts) | Sort-Object Size | Select-Object -Last 1
+
+        # The anchor and everything ahead of it must not have moved, and NOTHING
+        # may change length — --compact rewrites the table, never a filesystem.
+        Check "[$Style] anchor partition offset unchanged" ($tgtData.Offset -eq $srcData.Offset)
+        Check "[$Style] anchor partition size unchanged" ($tgtData.Size -eq $srcData.Size)
+        Check "[$Style] recovery partition size unchanged" ($tgtRecovery.Size -eq $srcRecovery.Size)
+        Check "[$Style] recovery partition GUID preserved" ("$($tgtRecovery.Guid)" -eq "$($srcRecovery.Guid)")
+        Check "[$Style] recovery partition moved DOWN" ($tgtRecovery.Offset -lt $srcRecovery.Offset)
+
+        # Packed against the anchor: the gap is closed to within one alignment unit.
+        $anchorEnd = $tgtData.Offset + $tgtData.Size
+        $packingSlack = $tgtRecovery.Offset - $anchorEnd
+        Write-Output "packing slack: $packingSlack bytes (anchor ends $anchorEnd, recovery starts $($tgtRecovery.Offset))"
+        Check "[$Style] recovery packed against the anchor" ($packingSlack -ge 0 -and $packingSlack -lt 1MB)
+        Check "[$Style] whole layout fits the smaller target" (
+            ($tgtRecovery.Offset + $tgtRecovery.Size) -le $targetDiskInfo.Size)
+
+        Update-HostStorageCache -ErrorAction SilentlyContinue
+        $dataPartition = Get-Partition -DiskNumber $targetDisk.Number | Sort-Object Size | Select-Object -Last 1
+        $dataMount = Get-MountRoot $targetDisk.Number $dataPartition 'compact'
+        $mountRoot = $dataMount.Root
+        $mounted = Test-Path (Join-Path $mountRoot 'data')
+        Check "[$Style] clone volume mounted" $mounted
+        if (-not $mounted) { throw "mount failed" }
+
+        $targetHashes = Get-ChildItem (Join-Path $mountRoot 'data') | Get-FileHash -Algorithm SHA256 | Sort-Object Path
+        Check "[$Style] file count matches" (@($targetHashes).Count -eq @($sourceHashes).Count)
+        for ($i = 0; $i -lt @($sourceHashes).Count; $i++) {
+            Check "[$Style] hash file$($i+1)" (@($targetHashes)[$i].Hash -eq @($sourceHashes)[$i].Hash)
+        }
+
+        $clonedRecovery = Get-Partition -DiskNumber $targetDisk.Number | Sort-Object Offset | Select-Object -Last 1
+        $recoveryMount = Get-MountRoot $targetDisk.Number $clonedRecovery 'compact-re'
+        $wimPath = Join-Path $recoveryMount.Root 'Recovery\WindowsRE\winre.wim'
+        if (Test-Path $wimPath) {
+            Check "[$Style] packed recovery payload intact" (
+                (Get-FileHash $wimPath -Algorithm SHA256).Hash -eq $recoveryHash)
+        } else {
+            Check "[$Style] packed recovery payload intact" $false
+            Write-Output "diagnostics: recovery access paths: $($clonedRecovery.AccessPaths -join ', ')"
+        }
+
+        $chkdskOutput = cmd /c "chkdsk $mountRoot /scan 2>&1"
+        Check "[$Style] chkdsk found no problems" (($chkdskOutput -join ' ') -match 'found no problems')
+        $chkdskRecovery = cmd /c "chkdsk $($recoveryMount.Root) /scan 2>&1"
+        Check "[$Style] chkdsk clean on the moved recovery volume" (($chkdskRecovery -join ' ') -match 'found no problems')
+    }
+    catch {
+        Write-Output "TEST ERROR [$Style]: $($_.Exception.Message)"
+        $script:fail = $true
+    }
+    finally {
+        foreach ($vhd in @($sourceVhd, $targetVhd)) {
+            try { "select vdisk file=`"$vhd`"`ndetach vdisk" | diskpart | Out-Null } catch { }
+            try { Remove-Item $vhd -Force -ErrorAction SilentlyContinue } catch { }
+        }
+
+        foreach ($tag in @('compact', 'compact-re', 'compact-src-re')) {
+            try { Remove-Item (Join-Path $WorkDir "mnt-$tag") -Force -Recurse -ErrorAction SilentlyContinue } catch { }
+        }
+    }
+}
+
+# The case --compact CANNOT rescue: the Windows partition alone is larger than
+# the target, so no amount of relocation helps and only a filesystem shrink on
+# the source would. Nothing destructive runs - the refusal happens during
+# planning - so this round is a pure --dry-run. It exists to cover the shrink
+# diagnostic (QueryVolumeAllocationTail), which the COMPACT round never reaches
+# because there --compact does fit.
+function Invoke-ShrinkAdviceRound {
+    $Style = 'SHRINKADVICE'
+    Write-Output "===== ROUND: $Style ====="
+    $sourceVhd = Join-Path $WorkDir 'clonesrc-shrink.vhdx'
+    $targetVhd = Join-Path $WorkDir 'clonetgt-shrink.vhdx'
+    $tinyVhd   = Join-Path $WorkDir 'clonetgt-tiny.vhdx'
+    try {
+        foreach ($vhd in @($sourceVhd, $targetVhd, $tinyVhd)) {
+            if (Test-Path $vhd) {
+                "select vdisk file=`"$vhd`"`ndetach vdisk" | diskpart | Out-Null
+                Remove-Item $vhd -Force -ErrorAction SilentlyContinue
+            }
+        }
+        @"
+create vdisk file="$sourceVhd" maximum=4096 type=expandable
+attach vdisk
+create vdisk file="$targetVhd" maximum=2048 type=expandable
+attach vdisk
+"@ | diskpart | Out-Null
+
+        $sourceDisk = Find-VhdDisk $sourceVhd
+        $targetDisk = Find-VhdDisk $targetVhd
+        if (-not $sourceDisk -or -not $targetDisk) { throw "could not find attached VHD disks" }
+
+        Initialize-Disk -Number $sourceDisk.Number -PartitionStyle GPT
+        New-Partition -DiskNumber $sourceDisk.Number -GptType $msrType -Size 16MB | Out-Null
+        # 3 GiB of Windows partition cannot fit a 2 GiB target no matter how it
+        # is packed, so the refusal must fall through to the shrink advice. The
+        # extra 512 KiB is deliberate: it makes the required shrink a non-whole
+        # number of MiB, which is the case where printing a truncated
+        # "shrink desired=" leaves the partition just too big to fit.
+        $partition = New-Partition -DiskNumber $sourceDisk.Number -Size (3GB + 512KB) -AssignDriveLetter
+        $volume = Format-Volume -Partition $partition -FileSystem NTFS -NewFileSystemLabel 'SRCSHRINK' -Confirm:$false
+        $sourceLetter = $volume.DriveLetter
+
+        # Write a file, then force allocation high in the volume so the shrink
+        # floor is a real measurement rather than trivially zero.
+        New-Item -ItemType Directory -Path "${sourceLetter}:\data" | Out-Null
+        $bytes = New-Object byte[] (200MB)
+        [System.Random]::new(11).NextBytes($bytes)
+        [System.IO.File]::WriteAllBytes("${sourceLetter}:\data\bulk.bin", $bytes)
+
+        # Plant stand-ins for the files NTFS refuses to relocate. diskclone
+        # finds these with GetFileAttributesEx, which stats purely by name, so
+        # ordinary files of the right names exercise the real lookup, sizing and
+        # totalling path. swapfile.sys is deliberately NOT planted: its absence
+        # must keep it out of the report.
+        [System.IO.File]::WriteAllBytes("${sourceLetter}:\hiberfil.sys", (New-Object byte[] (64MB)))
+        [System.IO.File]::WriteAllBytes("${sourceLetter}:\pagefile.sys", (New-Object byte[] (128MB)))
+        try { Write-VolumeCache -DriveLetter $sourceLetter } catch { }
+
+        Write-Output "--- diskclone --compact --dry-run (expect refusal with shrink advice) ---"
+        $out = cmd /c "`"$ExePath`" clone --source $($sourceDisk.Number) --target $($targetDisk.Number) --compact --dry-run 2>&1"
+        $exit = $LASTEXITCODE
+        $out | ForEach-Object { "$_" }
+        $text = ($out -join "`n")
+
+        Check "[$Style] refused even with --compact" ($exit -ne 0)
+        Check "[$Style] refusal is pure ASCII" (-not ($text.ToCharArray() | Where-Object { [int]$_ -gt 126 }))
+        Check "[$Style] names the Windows partition as the blocker" ($text -match 'Windows partition \(')
+        Check "[$Style] gives Disk Management / diskpart steps" ($text -match 'Shrink Volume' -and $text -match 'shrink desired=')
+        # The diagnostic under test: a real bitmap-derived allocation ceiling.
+        # Here it lands BELOW the requirement, so the tool must say the shrink
+        # has nothing to relocate rather than emit a pointless fsutil command.
+        Check "[$Style] reports a bitmap-derived allocation ceiling" ($text -match 'Allocation ceiling')
+        Check "[$Style] says the shrink should succeed outright" ($text -match 'should succeed outright')
+        Check "[$Style] no fsutil hint when the ceiling is already low enough" (
+            $text -notmatch 'fsutil volume querycluster')
+        # The highest allocated cluster is NOT by itself a hard floor - NTFS
+        # relocates ordinary files during a shrink as a matter of course.
+        # Claiming otherwise talks users out of shrinks that would have worked
+        # (seen for real: the cluster at the top of a 1.8 TiB volume was a
+        # VS Code extension bundle), so that wording must never come back.
+        Check "[$Style] never claims the shrink cannot reach the target" (
+            $text -notmatch 'will not\s+reach it')
+        # The immovable-file report: names, real sizes, a total, and the two
+        # commands that actually remove them. This is what turns "1.4 TiB free
+        # but Windows only offers 600 GiB" into something a user can act on.
+        # Scope these to the table itself. The advice prose below it mentions
+        # swapfile.sys legitimately ("removes pagefile.sys and swapfile.sys"),
+        # so a whole-output search cannot tell "absent, correctly unlisted" from
+        # "present and listed" - and would let the size checks match anywhere.
+        $tableMatch = [regex]::Match($text, '(?s)Immovable files on that volume(.*?)Removing them before the shrink')
+        Check "[$Style] immovable-file table present" $tableMatch.Success
+        if ($tableMatch.Success) {
+            $table = $tableMatch.Groups[1].Value
+            Check "[$Style] lists hiberfil.sys with its size" ($table -match 'hiberfil\.sys\s+64\.0 MiB')
+            Check "[$Style] lists pagefile.sys with its size" ($table -match 'pagefile\.sys\s+128\.0 MiB')
+            Check "[$Style] totals the immovable files" ($table -match 'total\s+192\.0 MiB')
+            Check "[$Style] omits absent swapfile.sys from the table" ($table -notmatch 'swapfile\.sys')
+        }
+        Check "[$Style] gives the hibernation command" ($text -match 'powercfg /h off')
+        Check "[$Style] gives the pagefile dialog path" ($text -match 'sysdm\.cpl' -and $text -match 'No paging file')
+        Check "[$Style] says to reboot before shrinking" ($text -match 'REBOOT')
+        Check "[$Style] names shadow-copy storage as the third culprit" ($text -match 'vssadmin list shadowstorage')
+
+        Check "[$Style] nothing was written to the target" (
+            (Get-Disk -Number $targetDisk.Number).PartitionStyle -eq 'RAW')
+
+        # Force the OTHER floor branch. Against a target this small the shrink
+        # floor necessarily sits ABOVE what is needed, which is what emits the
+        # fsutil command. That command is then RUN: a hint the user cannot paste
+        # is worse than no hint, and only executing it proves the volume
+        # spelling is right (the trailing-backslash GUID form the volume APIs
+        # hand back is exactly the one fsutil rejects).
+        @"
+create vdisk file="$tinyVhd" maximum=512 type=expandable
+attach vdisk
+"@ | diskpart | Out-Null
+        $tinyDisk = Find-VhdDisk $tinyVhd
+        if (-not $tinyDisk) { throw "could not attach the tiny target VHD" }
+
+        Write-Output "--- diskclone --compact --dry-run against a 512 MiB target ---"
+        $tinyOut = cmd /c "`"$ExePath`" clone --source $($sourceDisk.Number) --target $($tinyDisk.Number) --compact --dry-run 2>&1"
+        $tinyOut | ForEach-Object { "$_" }
+        $tinyText = ($tinyOut -join "`n")
+
+        Check "[$Style] tiny target reports the ceiling as too high" (
+            $tinyText -match 'Allocation ceiling' -and $tinyText -match 'above the')
+        Check "[$Style] tiny target does not prejudge the outcome" ($tinyText -notmatch 'will not\s+reach it')
+        Check "[$Style] explains movable vs immovable at that cluster" (
+            $tinyText -match 'an ordinary file' -and $tinyText -match 'immovable')
+        $hint = [regex]::Match($tinyText, 'fsutil volume querycluster \S+ 0x[0-9a-f]+').Value
+        Check "[$Style] fsutil hint emitted" ($hint -ne '')
+        Check "[$Style] fsutil volume argument has no trailing backslash" (
+            $tinyText -notmatch 'querycluster \S*\\ 0x')
+        Check "[$Style] fsutil hint names a drive letter or device path" (
+            $tinyText -match 'querycluster ([A-Za-z]:|\\\\\?\\Volume\{[0-9a-fA-F-]+\}) 0x[0-9a-f]+')
+        if ($hint) {
+            $hintOut = (cmd /c "$hint 2>&1") -join ' '
+            Write-Output "fsutil said: $hintOut"
+            Check "[$Style] emitted fsutil command actually runs" (
+                $hintOut -notmatch 'syntax is incorrect' -and
+                $hintOut -notmatch 'A local NTFS volume is required' -and
+                $hintOut -notmatch 'Invalid parameter')
+        }
+
+        # Last, because it changes the source: follow the advice EXACTLY. Shrink
+        # by the printed diskpart amount, re-run, and the same target must now
+        # be accepted. Advice that is off by a fraction of a MiB sends the user
+        # round the loop again for no visible reason.
+        $desired = [regex]::Match($text, 'shrink desired=(\d+)')
+        Check "[$Style] diskpart amount is a number" $desired.Success
+        if ($desired.Success) {
+            $shrinkMiB = [uint64]$desired.Groups[1].Value
+            $current = Get-Partition -DriveLetter $sourceLetter
+            Resize-Partition -DriveLetter $sourceLetter -Size ($current.Size - $shrinkMiB * 1MB)
+            Write-Output "shrank source by $shrinkMiB MiB as advised"
+
+            Write-Output "--- diskclone --compact --dry-run after following the advice ---"
+            $retryOut = cmd /c "`"$ExePath`" clone --source $($sourceDisk.Number) --target $($targetDisk.Number) --compact --dry-run 2>&1"
+            $retryExit = $LASTEXITCODE
+            $retryOut | ForEach-Object { "$_" }
+            Check "[$Style] following the advice exactly makes the clone fit" ($retryExit -eq 0)
+        }
+    }
+    catch {
+        Write-Output "TEST ERROR [$Style]: $($_.Exception.Message)"
+        $script:fail = $true
+    }
+    finally {
+        foreach ($vhd in @($sourceVhd, $targetVhd, $tinyVhd)) {
+            try { "select vdisk file=`"$vhd`"`ndetach vdisk" | diskpart | Out-Null } catch { }
+            try { Remove-Item $vhd -Force -ErrorAction SilentlyContinue } catch { }
+        }
+    }
+}
+
 Invoke-CloneRound 'GPT'
 Invoke-CloneRound 'MBR'
+Invoke-CompactRound
+Invoke-ShrinkAdviceRound
 if ($script:fail) { Write-Output 'RESULT: FAIL'; exit 1 } else { Write-Output 'RESULT: PASS'; exit 0 }

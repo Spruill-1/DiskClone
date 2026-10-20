@@ -13,6 +13,14 @@
 //   - Raw strategy copies the whole partition span through the source *disk*
 //     handle at the partition offset.
 //
+// Every extent is written at partition.targetOffset + <volume-relative
+// offset>, so the filesystem that lands on the target is always exactly the
+// size of the source's. That is what lets a partition be relocated freely
+// (--compact, --expand) or lengthened (--expand, then `extend filesystem`),
+// and equally what makes SHORTENING one impossible here: clusters live at
+// fixed volume-relative offsets, so only a filesystem-level shrink on the
+// source can reduce that span.
+//
 // The target disk handle is opened without NO_BUFFERING (buffered writes);
 // the clone orchestration issues FlushFileBuffers at the end of the copy loop.
 

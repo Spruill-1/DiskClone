@@ -27,8 +27,8 @@ Run from an elevated prompt (the manifest enforces this).
 
 ```
 diskclone list
-diskclone clone --source N --target N [--expand] [--new-ids] [--force] [--dry-run]
-                                      [--strip-oem] [--drivers DIR]
+diskclone clone --source N --target N [--expand | --compact] [--new-ids] [--force]
+                                      [--dry-run] [--strip-oem] [--drivers DIR]
 diskclone harvest-drivers DIR
 diskclone help
 diskclone completion powershell
@@ -55,6 +55,7 @@ Add-Content $PROFILE '. "$HOME\diskclone-completion.ps1"'
 | `--source N` | Source physical disk number (see `diskclone list`) |
 | `--target N` | Target physical disk number — **all data on it is destroyed** |
 | `--expand` | Grow the Windows partition to fill a larger target; trailing partitions (e.g. WinRE) are relocated to the end of the disk (see [Recovery environment](#recovery-environment-winre)) |
+| `--compact` | Pack the partitions after the Windows partition down against it, closing unallocated gaps so the layout fits a **smaller** target (see [Cloning to a smaller disk](#cloning-to-a-smaller-disk)). Mutually exclusive with `--expand` |
 | `--new-ids` | Stamp fresh disk/partition IDs and rebuild the BCD with `bcdboot` so source and clone can stay connected side by side |
 | `--force` | Skip the interactive confirmation (scripting) |
 | `--dry-run` | Print the clone plan and exit without touching anything |
@@ -96,8 +97,13 @@ and runs normally, which makes it easy to miss.
 
 diskclone detects this and says so in the plan (including under `--dry-run`):
 
-- **`--new-ids`** repairs it automatically with inbox
+- **`--new-ids`** re-points it automatically with inbox
   `reagentc /setreimage /path <recovery>:\Recovery\WindowsRE /target <clone>:\Windows`.
+  That rewrites `ReAgent.xml`, but `bcdboot` has just written a fresh boot
+  store without the source's WinRE boot entry, and whether Windows restores
+  that entry on first boot has not yet been verified on a booted clone. So
+  after the first boot, check `reagentc /info`; if WinRE is not `Enabled`, run
+  the same two commands as default mode below.
 - **Default mode** cannot: re-pointing means mounting the clone, which means
   bringing a disk online while it still carries the source's identity — and
   Windows resolves a duplicate identity by rewriting one of the two disks,
@@ -108,6 +114,95 @@ diskclone detects this and says so in the plan (including under `--dry-run`):
   reagentc /disable
   reagentc /enable
   ```
+
+### Cloning to a smaller disk
+
+What must fit on the target is the source's **layout**, not the bytes in use on it.
+Partition lengths are copied verbatim — the copy engine writes every extent at a
+volume-relative offset, so the filesystem that lands on the clone is always exactly
+the size of the source's. Free space *inside* the Windows volume buys nothing on its
+own, and a 2 TB disk that is 20% full still needs a 2 TB target.
+
+Two things therefore have to happen, and diskclone only does the second:
+
+1. **You shrink the Windows volume.** Disk Management → right-click the volume →
+   *Shrink Volume*, or `diskpart` → `select volume C` → `shrink desired=N`.
+   diskclone will not do this: it never writes to the source disk, and a failed
+   in-place shrink of the only OS volume has no safe recovery story.
+2. **`--compact` closes the gap that leaves.** A shrink frees space in the *middle*
+   of the disk — WinRE and any other trailing partitions stay parked at the old end,
+   so the layout still ends where it always did. No inbox tool can move a partition.
+   `--compact` packs everything after the Windows partition down against it:
+
+   ```
+   diskclone clone --source 0 --target 1 --compact --new-ids
+   ```
+
+The Windows partition is the anchor: it does not move, and neither does anything
+ahead of it (the ESP, and on ARM64 the platform/firmware partitions, are referenced
+by absolute location). **No partition changes length** — `--compact` rewrites the
+partition table and nothing else, so no filesystem is inspected, trusted or modified.
+Relocating the recovery partition does invalidate the clone's WinRE registration,
+handled exactly as under `--expand` (see [Recovery environment](#recovery-environment-winre)).
+
+If the target still does not fit, the refusal does the arithmetic: it prints the
+planned partition table, how much unallocated space `--compact` would reclaim, and
+the exact size the Windows partition must come down to.
+
+It also answers the question that usually comes next — *"Windows only offered me
+half of what you're asking for"*. Free space is a poor predictor of how far NTFS
+will shrink; what matters is the **highest allocated cluster**, since shrinking past
+it means relocating whatever sits there. diskclone reads that from the volume bitmap
+(read-only, no lock, no shrink attempted) and reports it as a ceiling — deliberately
+*not* as a verdict, because NTFS relocates ordinary files as a matter of course and
+only immovable ones actually pin a shrink:
+
+```
+  Allocation ceiling: the highest allocated cluster sits at 1.08 TiB, above the
+  928.22 GiB you need. Shrinking past it means relocating what is up
+  there, and whether that works depends entirely on WHAT is up there - NTFS
+  moves ordinary files as a matter of course, and immovable ones not at all.
+  Settle which case this is (elevated):
+    fsutil volume querycluster C: 0x10f4a2b1
+      an ordinary file  -> the shrink can move it; expect to repeat the
+                           shrink a few times, and 'defrag C: /X' helps
+      pagefile/hiberfil -> a real floor; clear it as below, then reboot
+      $Mft / $LogFile / anything under \$Extend -> NTFS metadata, immovable;
+                           chkdsk and a defrag pass are the only levers
+```
+
+`fsutil volume querycluster` names the file occupying that cluster, which turns a
+shrink that silently stops short into a specific thing to go disable. It is printed
+with the volume's drive letter where it has one, falling back to the volume device
+path *without* a trailing backslash — the trailing-backslash GUID form that the
+volume APIs return is the one spelling `fsutil` rejects.
+
+Because the answer is nearly always one of the same three files, the refusal also
+measures them directly and prints the commands that remove them:
+
+```
+  Immovable files on that volume - NTFS will not relocate these, so a
+  shrink stops at the highest one no matter how much free space there is:
+    hiberfil.sys     19.1 GiB
+    pagefile.sys     33.2 GiB
+    swapfile.sys     16.0 MiB
+    ----------------
+    total            52.3 GiB
+
+  Removing them before the shrink is the single highest-leverage step:
+    powercfg /h off
+        removes hiberfil.sys (also turns off Fast Startup)
+    sysdm.cpl -> Advanced -> Performance: Settings -> Advanced ->
+    Virtual Memory: Change -> uncheck automatic -> No paging file -> Set
+        removes pagefile.sys and swapfile.sys
+  REBOOT after both, then shrink. Restore both once the clone is made.
+  Shadow-copy storage (System Protection) is the third usual culprit:
+    vssadmin list shadowstorage
+```
+
+Sizes come from `GetFileAttributesEx`, which reads metadata without opening the
+file — `pagefile.sys` and `hiberfil.sys` cannot be opened at all while in use, so
+nothing handle-based would see them. Files that are absent are simply omitted.
 
 ### Cloning into a different machine
 
@@ -199,7 +294,7 @@ addresses activation.
 | 1 | Usage error |
 | 2 | Not elevated |
 | 3 | Safety refusal (target not modified) |
-| 4 | VSS failure — snapshots are taken *before* the target is touched, so the target is not modified |
+| 4 | Source could not be frozen — a volume could be neither VSS-snapshotted nor exclusively locked for a consistent copy. Both are attempted *before* the target is touched, so the target is not modified |
 | 5 | Copy/I-O error — the error message states explicitly whether the target was already wiped |
 | 6 | Finalization failure — data copy succeeded; the message contains the manual commands to finish (temp drive letters are kept mounted so those commands work as printed) |
 | 130 | Cancelled by user — the message states the target's actual state |
@@ -221,7 +316,9 @@ The tool refuses to run (exit 3, before any write) when:
 - any source partition is BitLocker-protected — on **or suspended**
   (decrypt fully first: `manage-bde -off C:`)
 - the source has MBR extended/logical partitions
-- the target is smaller than the source layout requires (no shrinking in v1)
+- the target is smaller than the planned layout requires — the refusal prints the
+  partition table, how much `--compact` could reclaim, and how far the Windows
+  volume must be shrunk (see [Cloning to a smaller disk](#cloning-to-a-smaller-disk))
 
 Before any destructive work, the plan and the confirmation prompt both list what
 the target currently holds — partition sizes, drive letters and volume labels —
@@ -257,7 +354,9 @@ fatal, because the running OS volume can never be locked.
 
 ## Known v1 limitations
 
-- No shrink-to-smaller-disk support (target must fit the source layout).
+- diskclone never shrinks a filesystem. Cloning to a smaller disk works only once
+  *you* have shrunk the Windows volume; `--compact` then closes the gap that leaves.
+  See [Cloning to a smaller disk](#cloning-to-a-smaller-disk).
 - BitLocker sources must be decrypted first; the clone is written unencrypted
   (re-enable BitLocker on the clone after first boot if desired).
 - ReFS volumes are copied raw (full partition span) rather than used-clusters-only.
@@ -270,7 +369,8 @@ fatal, because the running OS volume can never be locked.
   See [Cloning into a different machine](#cloning-into-a-different-machine).
 - In default identity mode a relocated recovery partition needs one manual
   `reagentc /disable && reagentc /enable` after first boot; only `--new-ids`
-  can repair it automatically.
+  can re-point it automatically, and whether that alone leaves WinRE enabled
+  after first boot is not yet verified (check `reagentc /info`).
 
 ## Validated hardware
 
@@ -392,7 +492,8 @@ than carrying one binary between them.
 
 ## Design notes
 
-- The target's final partition table (including `--expand` sizes) is authored in a single
+- The target's final partition table (including `--expand` sizes and `--compact`
+  offsets) is authored in a single
   `IOCTL_DISK_SET_DRIVE_LAYOUT_EX` call; GPT backup structures land at the true end of
   the target disk automatically.
 - NTFS copies read the volume bitmap via `FSCTL_GET_VOLUME_BITMAP` and additionally
@@ -445,9 +546,12 @@ limits:
   locking of non-NTFS source volumes have never executed against a real Windows
   image, because exercising them requires a physical second disk and a real
   installation. CI's VHDX test covers the copy path, partition-table authoring,
-  `--expand` relocation and identity preservation — and nothing beyond that; in
-  particular its only raw-copied partition is an MSR, which has no volume, so
-  the source-locking path is never reached there either. A green CI badge should
+  `--expand` relocation, `--compact` packing and identity preservation — and
+  nothing beyond that; in particular its only raw-copied partition is an MSR,
+  which has no volume, so the source-locking path is never reached there either.
+  `--compact` has additionally **never been run against a real Windows install**:
+  its VHDX round asserts the packing arithmetic and payload integrity, but
+  nothing has yet booted from a compacted clone. A green CI badge should
   be read with that scope in mind. See
   [Validated hardware](#validated-hardware) for what has been run live.
 - **"No security findings" is a bounded claim.** The security lens surfaced

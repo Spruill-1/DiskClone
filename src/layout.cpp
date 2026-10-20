@@ -135,6 +135,237 @@ namespace DiskClone
             }
             }
         }
+
+        // The target-too-small refusal is the one users are most likely to hit
+        // and least able to act on from a bare "X < Y". The number that matters
+        // is not the target's size but where the layout's last partition ENDS,
+        // and the remedy is either a flag they did not pass or a shrink only
+        // they can perform. Do the arithmetic for them and name the partition
+        // that is actually binding — guessing wrong here costs a full re-run
+        // against a disk that takes an hour to copy.
+        [[noreturn]] void RefuseTargetTooSmall(const ClonePlan& plan, uint64_t gptReserve)
+        {
+            const uint64_t targetSize = plan.targetDisk.size;
+
+            std::wstring message = L"target too small: " + FormatBytes(targetSize) +
+                L" available, " + FormatBytes(plan.requiredTargetBytes) + L" required.\n\n";
+            message += L"  Partition lengths are copied verbatim, so the planned layout must fit\n"
+                       L"  as-is. It currently ends at " + FormatBytes(plan.requiredTargetBytes) +
+                L", past the end of the target disk:\n\n";
+
+            // Carry the starting offset as well as the size: without it a
+            // partition whose size and end round to the same figure (offset
+            // 32 MiB + 1.0 GiB prints as "1.0 GiB" for both) reads as a bug in
+            // the tool rather than as the display rounding it is.
+            message += L"    #    Kind       Starts at       Size            Ends at\n";
+            for (size_t i = 0; i < plan.parts.size(); ++i)
+            {
+                const auto& planned = plan.parts[i];
+                wchar_t row[240];
+                swprintf_s(row, L"    %-4zu %-10s %-15s %-15s %-15s%s\n",
+                    i + 1,
+                    PartitionKindName(plan, planned).c_str(),
+                    FormatBytes(planned.targetOffset).c_str(),
+                    FormatBytes(planned.targetLength).c_str(),
+                    FormatBytes(planned.targetOffset + planned.targetLength).c_str(),
+                    planned.isWindowsPartition ? L"  <- Windows" : L"");
+                message += row;
+            }
+
+            message += L"\n";
+
+            size_t windowsIndex = SIZE_MAX;
+            for (size_t i = 0; i < plan.parts.size(); ++i)
+            {
+                if (plan.parts[i].isWindowsPartition) { windowsIndex = i; break; }
+            }
+
+            if (windowsIndex == SIZE_MAX)
+            {
+                message += L"  No Windows partition could be identified, so --compact cannot run:\n"
+                           L"  it uses that partition as the anchor deciding what may move.\n"
+                           L"  Use a target of at least " + FormatBytes(plan.requiredTargetBytes) + L".";
+                Refuse(message);
+            }
+
+            // Replay --compact's packing to report what it would buy, whether or
+            // not it was requested. Kept in step with the real loop in
+            // BuildClonePlan by construction: same anchor, same alignment.
+            const auto& windows = plan.parts[windowsIndex];
+            const uint64_t windowsStart = windows.src.offset;
+            const uint64_t windowsEndPacked = AlignUp(windowsStart + windows.targetLength, kMiB);
+            uint64_t packedCursor = windowsEndPacked;
+            for (const auto& planned : plan.parts)
+            {
+                if (planned.src.offset <= windowsStart || planned.isWindowsPartition) { continue; }
+                packedCursor = std::min(planned.src.offset, AlignUp(packedCursor, kMiB)) + planned.targetLength;
+            }
+
+            const uint64_t packedRequired = packedCursor + gptReserve;
+            const uint64_t trailingFootprint = packedCursor - windowsEndPacked;
+            const uint64_t reclaimable = plan.requiredTargetBytes > packedRequired
+                ? plan.requiredTargetBytes - packedRequired
+                : 0;
+
+            if (!plan.opts.compact && reclaimable > 0)
+            {
+                message += L"  " + FormatBytes(reclaimable) +
+                    L" of that is unallocated space sitting between partitions.\n";
+                if (targetSize >= packedRequired)
+                {
+                    message += L"  --compact closes those gaps by packing the partitions after the Windows\n"
+                               L"  partition down against it, bringing the requirement to " +
+                        FormatBytes(packedRequired) + L",\n"
+                        L"  which fits. Re-run with --compact.";
+                    Refuse(message);
+                }
+
+                message += L"  --compact would close them, bringing the requirement to " +
+                    FormatBytes(packedRequired) + L", which still\n  does not fit.\n\n";
+            }
+
+            // Every byte reclaimable by moving partitions has been reclaimed. What
+            // remains is the Windows partition's own length, and only a filesystem
+            // shrink on the SOURCE can change that — which diskclone will not do,
+            // because it never writes to the source disk.
+            const uint64_t overhead = windowsStart + trailingFootprint + gptReserve;
+            const uint64_t alignedLimit = targetSize > overhead
+                ? AlignDown(targetSize - trailingFootprint - gptReserve, kMiB)
+                : 0;
+            if (alignedLimit <= windowsStart)
+            {
+                message += L"  Even a zero-length Windows partition would not fit: the partitions\n"
+                           L"  around it already account for " + FormatBytes(overhead) +
+                    L". Use a larger target.";
+                Refuse(message);
+            }
+
+            const uint64_t maxWindows = alignedLimit - windowsStart;
+            const uint64_t shrinkBy = windows.targetLength > maxWindows
+                ? windows.targetLength - maxWindows
+                : 0;
+
+            message += L"  The Windows partition (" + FormatBytes(windows.targetLength) +
+                L") is what does not fit. Only a filesystem\n"
+                L"  shrink on the SOURCE can change that, and diskclone never writes to the\n"
+                L"  source disk - so that step is yours:\n\n"
+                L"    1. Disk Management -> right-click the Windows volume -> Shrink Volume\n"
+                L"       (or: diskpart -> select volume <letter> -> shrink desired=" +
+                std::to_wstring(AlignUp(shrinkBy, kMiB) / kMiB) + L")\n"
+                L"    2. Shrink by at least " + FormatBytes(shrinkBy) + L", leaving " +
+                FormatBytes(maxWindows) + L" or less\n"
+                L"    3. Re-run this command with --compact\n\n";
+
+            // "Shrink by 931 GiB" is only actionable if NTFS will actually go
+            // that far, and free space is a poor predictor: what binds is the
+            // HIGHEST ALLOCATED CLUSTER, because NTFS will not relocate an
+            // immovable file to get below it. Reading that from the volume
+            // bitmap turns "Windows only offered me 600 GiB and I don't know
+            // why" into a number and a command that names the file in the way.
+            std::optional<VolumeAllocationTail> tail;
+            if (!windows.srcVolumeGuidPath.empty())
+            {
+                tail = QueryVolumeAllocationTail(windows.srcVolumeGuidPath);
+            }
+
+            if (tail.has_value())
+            {
+                if (tail->allocationCeilingBytes > maxWindows)
+                {
+                    // Do NOT present this as a verdict. The highest allocated
+                    // cluster is where allocation ENDS, not where movement
+                    // stops: NTFS relocates ordinary files during a shrink as a
+                    // matter of course, and only immovable ones pin it. Saying
+                    // "the shrink will not reach it" talks users out of shrinks
+                    // that would have worked - observed in practice, where the
+                    // cluster at the top of a 1.8 TiB volume turned out to be a
+                    // VS Code extension bundle. Report the number, then hand
+                    // over the command that settles which case this is.
+                    wchar_t lcnHex[32];
+                    swprintf_s(lcnHex, L"0x%llx", static_cast<unsigned long long>(tail->highestAllocatedLcn));
+
+                    // fsutil names a volume by drive letter or by device path.
+                    // The trailing-backslash GUID form that the volume APIs hand
+                    // back is the one spelling it rejects outright ("A local NTFS
+                    // volume is required"), so never paste guidPath in verbatim.
+                    std::wstring fsutilVolume = windows.srcVolumeLetter;
+                    if (fsutilVolume.empty())
+                    {
+                        fsutilVolume = windows.srcVolumeGuidPath;
+                        if (!fsutilVolume.empty() && fsutilVolume.back() == L'\\') { fsutilVolume.pop_back(); }
+                    }
+
+                    message += L"  Allocation ceiling: the highest allocated cluster sits at " +
+                        FormatBytes(tail->allocationCeilingBytes) + L", above the\n"
+                        L"  " + FormatBytes(maxWindows) + L" you need. Shrinking past it means relocating what is up\n"
+                        L"  there, and whether that works depends entirely on WHAT is up there - NTFS\n"
+                        L"  moves ordinary files as a matter of course, and immovable ones not at all.\n"
+                        L"  Settle which case this is (elevated):\n"
+                        L"    fsutil volume querycluster " + fsutilVolume + L" " + lcnHex + L"\n"
+                        L"      an ordinary file  -> the shrink can move it; expect to repeat the\n"
+                        L"                           shrink a few times, and 'defrag " +
+                        (windows.srcVolumeLetter.empty() ? std::wstring(L"<drive>") : windows.srcVolumeLetter) +
+                        L" /X' helps\n"
+                        L"      pagefile/hiberfil -> a real floor; clear it as below, then reboot\n"
+                        L"      $Mft / $LogFile / anything under \\$Extend -> NTFS metadata, immovable;\n"
+                        L"                           chkdsk and a defrag pass are the only levers";
+                }
+                else
+                {
+                    message += L"  Allocation ceiling: nothing is allocated above " +
+                        FormatBytes(tail->allocationCeilingBytes) + L", which is already below\n"
+                        L"  the " + FormatBytes(maxWindows) + L" you need - so the shrink has nothing to relocate and\n"
+                        L"  should succeed outright.";
+                }
+            }
+            else
+            {
+                message += L"  Windows may decline to shrink that far when immovable files sit high\n"
+                           L"  in the volume.";
+            }
+
+            // Naming the immovable files WITH THEIR SIZES is the difference
+            // between advice and instructions: these are the files that put the
+            // shrink floor where it is, a user cannot see them in Explorer, and
+            // "you have 1.4 TiB free" gives no hint that 52 GiB of it is
+            // unreclaimable until two settings change and the machine reboots.
+            std::vector<ImmovableFile> immovable;
+            if (!windows.srcVolumeGuidPath.empty())
+            {
+                immovable = QueryImmovableFiles(windows.srcVolumeGuidPath);
+            }
+
+            if (!immovable.empty())
+            {
+                uint64_t immovableTotal = 0;
+                message += L"\n\n  Immovable files on that volume - NTFS will not relocate these, so a\n"
+                           L"  shrink stops at the highest one no matter how much free space there is:\n";
+                for (const auto& file : immovable)
+                {
+                    wchar_t row[128];
+                    swprintf_s(row, L"    %-16s %s\n", file.name, FormatBytes(file.bytes).c_str());
+                    message += row;
+                    immovableTotal += file.bytes;
+                }
+
+                message += L"    " + std::wstring(16, L'-') + L"\n";
+                wchar_t totalRow[128];
+                swprintf_s(totalRow, L"    %-16s %s\n\n", L"total", FormatBytes(immovableTotal).c_str());
+                message += totalRow;
+
+                message += L"  Removing them before the shrink is the single highest-leverage step:\n"
+                           L"    powercfg /h off\n"
+                           L"        removes hiberfil.sys (also turns off Fast Startup)\n"
+                           L"    sysdm.cpl -> Advanced -> Performance: Settings -> Advanced ->\n"
+                           L"    Virtual Memory: Change -> uncheck automatic -> No paging file -> Set\n"
+                           L"        removes pagefile.sys and swapfile.sys\n"
+                           L"  REBOOT after both, then shrink. Restore both once the clone is made.\n"
+                           L"  Shadow-copy storage (System Protection) is the third usual culprit:\n"
+                           L"    vssadmin list shadowstorage";
+            }
+
+            Refuse(message);
+        }
     }
 
     ClonePlan BuildClonePlan(const CloneOptions& opts,
@@ -270,6 +501,20 @@ namespace DiskClone
                 if (volume.diskNumber == sourceDisk->number && volume.offset == partition.offset)
                 {
                     planned.srcVolumeGuidPath = volume.guidPath;
+
+                    // Keep a plain drive letter when there is one, for commands
+                    // printed for the user to run. VolumeInfo::letters is a
+                    // display string that may hold several mounts space-separated
+                    // (including folder mount points), so take it from the raw
+                    // mount paths and only when it is a bare "X:\".
+                    for (const auto& mountPath : volume.mountPaths)
+                    {
+                        if (mountPath.size() == 3 && mountPath[1] == L':' && mountPath[2] == L'\\')
+                        {
+                            planned.srcVolumeLetter = mountPath.substr(0, 2);
+                            break;
+                        }
+                    }
                 }
             }
 
@@ -287,23 +532,12 @@ namespace DiskClone
                     : planned.src.mbrActive);
         }
 
-        // Required size without expansion: end of last partition + GPT reserve.
         uint64_t gptReserve = sourceDisk->style == PARTITION_STYLE_GPT ? kMiB : 0;
-        uint64_t lastPartitionEnd = 0;
-        for (const auto& planned : plan.parts)
-        {
-            lastPartitionEnd = std::max(lastPartitionEnd, planned.src.offset + planned.src.length);
-        }
 
-        plan.requiredTargetBytes = lastPartitionEnd + gptReserve;
-        if (targetDisk->size < plan.requiredTargetBytes)
-        {
-            Refuse(L"target too small: " + FormatBytes(targetDisk->size) + L" < required " +
-                FormatBytes(plan.requiredTargetBytes) + L" (shrinking is unsupported in v1)");
-        }
-
-        // Identify the Windows partition ONCE, here — --expand sizing and the
-        // --new-ids finalizer (bcdboot target) must agree on the same partition.
+        // Identify the Windows partition ONCE, here — --expand sizing, --compact
+        // packing and the --new-ids finalizer (bcdboot target) must agree on the
+        // same partition. This runs BEFORE the target-size check because
+        // --compact rewrites the layout that check measures.
         {
             size_t windowsIndex = FindWindowsPartition(*sourceDisk, plan.parts, volumes, sourceDisk->isSystemDisk);
             if (windowsIndex != SIZE_MAX)
@@ -314,10 +548,66 @@ namespace DiskClone
             {
                 Refuse(L"--expand: cannot identify the Windows partition (no NTFS basic-data partition); retry without --expand");
             }
+            else if (opts.compact)
+            {
+                Refuse(L"--compact: cannot identify the Windows partition (no NTFS basic-data partition); "
+                    L"it is the anchor that decides which partitions may move");
+            }
             else if (opts.newIds)
             {
                 Refuse(L"--new-ids: cannot identify the Windows partition (no NTFS basic-data partition) for bcdboot");
             }
+        }
+
+        // --compact: pack the partitions that follow the Windows partition down
+        // against it, closing unallocated gaps so an otherwise oversized layout
+        // fits a smaller target. The mirror of --expand — same anchor (nothing
+        // at or before the Windows partition moves, because the ESP and any
+        // platform/firmware partitions ahead of it are referenced by absolute
+        // location), opposite direction.
+        //
+        // No partition changes LENGTH here. The copy engine writes every extent
+        // at a volume-relative offset, so a partition that kept its length
+        // carries a byte-identical filesystem no matter where it lands. That is
+        // what makes this purely mechanical: only the partition table moves, and
+        // no filesystem is inspected, trusted, or modified.
+        if (opts.compact)
+        {
+            size_t windowsIndex = 0;
+            while (windowsIndex < plan.parts.size() && !plan.parts[windowsIndex].isWindowsPartition)
+            {
+                ++windowsIndex;
+            }
+
+            const auto& windowsPartition = plan.parts[windowsIndex];
+            uint64_t windowsStart = windowsPartition.src.offset;
+            uint64_t cursor = AlignUp(windowsStart + windowsPartition.src.length, kMiB);
+            for (auto& planned : plan.parts)
+            {
+                if (planned.src.offset <= windowsStart || planned.isWindowsPartition) { continue; }
+
+                // Packing only ever moves a partition DOWN. A source whose table
+                // is already tighter than the cursor would mean overlapping
+                // partitions upstream; leave those alone rather than shuffle a
+                // layout we do not understand.
+                uint64_t packedStart = std::min(planned.src.offset, AlignUp(cursor, kMiB));
+                planned.targetOffset = packedStart;
+                cursor = packedStart + planned.targetLength;
+            }
+        }
+
+        // Required size: end of the last partition AS PLANNED (--compact may have
+        // moved it down) + GPT reserve.
+        uint64_t lastPartitionEnd = 0;
+        for (const auto& planned : plan.parts)
+        {
+            lastPartitionEnd = std::max(lastPartitionEnd, planned.targetOffset + planned.targetLength);
+        }
+
+        plan.requiredTargetBytes = lastPartitionEnd + gptReserve;
+        if (targetDisk->size < plan.requiredTargetBytes)
+        {
+            RefuseTargetTooSmall(plan, gptReserve);
         }
 
         // --expand: relocate trailing partitions to disk end, grow Windows partition.
@@ -477,9 +767,10 @@ namespace DiskClone
     //
     // where guid is the GPT DISK GUID (not the partition's). The clone gets a
     // byte-for-byte copy of that file, so it goes stale when --new-ids
-    // restamps the identity or --expand relocates the recovery partition.
-    // WinRE inside the Windows partition survives --expand (that partition
-    // grows in place rather than moving) but not --new-ids.
+    // restamps the identity, or when --expand or --compact relocates the
+    // recovery partition. WinRE inside the Windows partition survives both
+    // relocation modes (that partition never moves — it is --compact's anchor,
+    // and --expand grows it in place) but not --new-ids.
     bool RecoveryRegistrationInvalidated(const ClonePlan& plan)
     {
         if (plan.opts.newIds) { return true; }
@@ -498,6 +789,7 @@ namespace DiskClone
     {
         std::wstring flags;
         if (plan.opts.expand) { flags += L"  [--expand]"; }
+        if (plan.opts.compact) { flags += L"  [--compact]"; }
         if (plan.opts.newIds) { flags += L"  [--new-ids]"; }
         if (plan.opts.stripOem) { flags += L"  [--strip-oem]"; }
         if (!plan.opts.driversPath.empty()) { flags += L"  [--drivers]"; }
@@ -553,16 +845,17 @@ namespace DiskClone
                 FsKindName(planned.fs),
                 planned.strategy == CopyStrategy::NtfsBitmap ? L"used clusters" : L"raw",
                 !planned.isWindowsPartition ? L""
-                    : plan.opts.expand ? L" (Windows, expanded)" : L" (Windows)");
+                    : plan.opts.expand ? L" (Windows, expanded)"
+                    : plan.opts.compact ? L" (Windows, anchor)" : L" (Windows)");
         }
 
         wprintf(L"\n");
 
         // MBR records a basic volume in HKLM\SYSTEM\MountedDevices as
-        // {disk signature + partition starting byte offset}. --expand preserves
-        // the signature but changes the offset of anything it relocates, so the
-        // clone's copied map no longer matches and mountmgr assigns a fresh
-        // letter at first boot. GPT is immune (letters follow the partition
+        // {disk signature + partition starting byte offset}. --expand and
+        // --compact both preserve the signature but change the offset of
+        // anything they relocate, so the clone's copied map no longer matches
+        // and mountmgr assigns a fresh letter at first boot. GPT is immune (letters follow the partition
         // GUID, which is preserved), and --new-ids clears the map deliberately —
         // so this only bites MBR in the default identity mode, where the clone
         // cannot be mounted to repair it. All that is left is to say so.
