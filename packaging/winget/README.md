@@ -15,13 +15,28 @@ to the GitHub release as `winget-manifests.zip`.
 
 ## Submitting
 
-The **first** submission creates the package. Either PR the rendered manifests
-by hand, or let `wingetcreate` build them interactively (it picks a current
-schema version and validates as it goes):
+Every submission must carry **both** architectures, x64 and arm64. The rendered
+manifests always do: the installer template has one entry per architecture, and
+`render.ps1` refuses to render if either zip is missing. Any path that starts
+from a single URL produces a manifest with that one architecture only, and
+winget then offers ARM64 machines nothing, or the emulated x64 binary.
+
+The **first** submission creates the package. Submit the rendered manifests,
+which already hold the reviewed description, tags, and both installers:
 
 ```
 winget install Microsoft.WingetCreate
-wingetcreate new https://github.com/Spruill-1/DiskClone/releases/download/v1.0.0/diskclone-1.0.0-x64.zip
+# unzip winget-manifests.zip from the release into .\winget-1.0.0, then:
+winget validate --manifest .\winget-1.0.0
+wingetcreate submit .\winget-1.0.0
+```
+
+If you would rather have `wingetcreate` build them interactively, pass **both**
+URLs:
+
+```
+wingetcreate new https://github.com/Spruill-1/DiskClone/releases/download/v1.0.0/diskclone-1.0.0-x64.zip ^
+                 https://github.com/Spruill-1/DiskClone/releases/download/v1.0.0/diskclone-1.0.0-arm64.zip
 ```
 
 **Subsequent** releases are a version bump. Download `winget-manifests.zip` from
@@ -44,6 +59,11 @@ step so a bad tag cannot auto-propagate into the public repository.
 winget validate --manifest <folder>
 winget install --manifest <folder>
 ```
+
+`winget install` picks the entry for the machine it runs on, so on an x64 box
+it only proves the x64 entry. Repeat it on an ARM64 machine to prove the arm64
+one; `diskclone --version` there should run natively. Task Manager's
+Architecture column says ARM64, not x64.
 
 The second one installs locally from the manifest and is the only way to catch a
 wrong `RelativeFilePath` — that path depends on the archive's internal layout,
