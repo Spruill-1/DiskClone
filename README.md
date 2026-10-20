@@ -374,9 +374,12 @@ fatal, because the running OS volume can never be locked.
 
 ## Validated hardware
 
-Both architectures are built and smoke-tested in CI, but "builds" and "the clone
-boots" are different claims. The following have been exercised live — cloning a
-running system disk and booting from the result:
+Both architectures are built in CI, but CI runners are x64 and cannot execute
+the ARM64 binary, so only the x64 build is smoke-tested and runs the VHDX test
+there. The ARM64 build has passed the same VHDX test natively on a Snapdragon
+X2 Elite Extreme. Even so, "the tests pass" and "the clone boots" are different
+claims. The following have been exercised live — cloning a running system disk
+and booting from the result:
 
 | Architecture | Platform | Storage | Exercised |
 |---|---|---|---|
