@@ -60,10 +60,12 @@ winget validate --manifest <folder>
 winget install --manifest <folder>
 ```
 
-`winget install` picks the entry for the machine it runs on, so on an x64 box
-it only proves the x64 entry. Repeat it on an ARM64 machine to prove the arm64
-one; `diskclone --version` there should run natively. Task Manager's
-Architecture column says ARM64, not x64.
+`winget install` picks the entry for the machine it runs on, so an x64 machine
+can only prove the x64 entry. **Run this check on an ARM64 machine**, which can
+prove both: the plain install takes the arm64 entry (Task Manager's
+Architecture column should say ARM64 while `diskclone` runs), and after
+`winget uninstall Spruill-1.DiskClone`, adding `--architecture x64` exercises the
+x64 entry under emulation.
 
 The second one installs locally from the manifest and is the only way to catch a
 wrong `RelativeFilePath` — that path depends on the archive's internal layout,
