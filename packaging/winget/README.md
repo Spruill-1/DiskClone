@@ -21,7 +21,7 @@ schema version and validates as it goes):
 
 ```
 winget install Microsoft.WingetCreate
-wingetcreate new https://github.com/Spruill-1/DiskClone/releases/download/v0.1.0/diskclone-0.1.0-x64.zip
+wingetcreate new https://github.com/Spruill-1/DiskClone/releases/download/v1.0.0/diskclone-1.0.0-x64.zip
 ```
 
 **Subsequent** releases are a version bump. Download `winget-manifests.zip` from
@@ -29,9 +29,9 @@ the release, validate, and PR into
 `manifests/s/Spruill-1/DiskClone/<version>/` — or automate it:
 
 ```
-wingetcreate update Spruill-1.DiskClone --version 0.2.0 --submit ^
-  --urls https://github.com/Spruill-1/DiskClone/releases/download/v0.2.0/diskclone-0.2.0-x64.zip ^
-         https://github.com/Spruill-1/DiskClone/releases/download/v0.2.0/diskclone-0.2.0-arm64.zip
+wingetcreate update Spruill-1.DiskClone --version 1.1.0 --submit ^
+  --urls https://github.com/Spruill-1/DiskClone/releases/download/v1.1.0/diskclone-1.1.0-x64.zip ^
+         https://github.com/Spruill-1/DiskClone/releases/download/v1.1.0/diskclone-1.1.0-arm64.zip
 ```
 
 `--submit` needs a GitHub token with permission to fork and PR. That token is

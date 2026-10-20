@@ -4,8 +4,8 @@
 // (VERSIONINFO resource) and main.cpp (--version). Keep in sync with release
 // tags; winget manifests reference this version.
 
-#define DC_VERSION_MAJOR 0
-#define DC_VERSION_MINOR 1
+#define DC_VERSION_MAJOR 1
+#define DC_VERSION_MINOR 0
 #define DC_VERSION_PATCH 0
 
 #define DC_STR2(x) L#x

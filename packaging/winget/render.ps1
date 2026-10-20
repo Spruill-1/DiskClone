@@ -8,7 +8,7 @@
 
 [CmdletBinding()]
 param(
-    # Version without the leading 'v', e.g. "0.1.0".
+    # Version without the leading 'v', e.g. "1.0.0".
     [Parameter(Mandatory = $true)][string]$Version,
 
     # Directory holding diskclone-<version>-x64.zip and -arm64.zip.
